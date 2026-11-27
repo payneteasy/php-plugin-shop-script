@@ -78,11 +78,13 @@ class payneteasyPayment extends waPayment implements waIPayment
              ->setOption('additionalCommonText', 'payment-' . rand(1111, 9999));
         $order = waOrder::factory($order_data);
 
-        // The card data of the order is kept only in memory for this request: it
-        // leaves the database before anything else can fail or return early.
+        // The full card data lives only in this variable, for this request. The database keeps
+        // at most the last four digits, and they are removed again at the end of this step.
+        $card = $this->takeCardData($payment_form_data);
         try {
             $this->forgetCardData($order->id);
             $this->forgetStaleCardData();
+            $this->storeCardLastFour($order->id, $card['credit_card_number'] ?? '');
         } catch (\Exception $e) {
             $this->logger->error('payment > cannot remove card data: ' . $e->getMessage() . '; Order id: ' . $order->id);
         }
@@ -109,7 +111,7 @@ class payneteasyPayment extends waPayment implements waIPayment
             if ($this->payment_method == 'direct') {
                 if (!$has_payment) {
                     // Card data is sent only once and is not stored after that
-                    $response = $this->getPayUrl($order);
+                    $response = $this->getPayUrl($order, $card);
                     if (empty($response['paynet-order-id'])) {
                         return $this->renderGatewayError($order->id, $response);
                     }
@@ -130,7 +132,7 @@ class payneteasyPayment extends waPayment implements waIPayment
                     ? $this->getOpenFormUrl($order->id, $status)
                     : '';
                 if ($pay_url === '') {
-                    $response = $this->getPayUrl($order);
+                    $response = $this->getPayUrl($order, $card);
                     $pay_url = (string)($response['redirect-url'] ?? '');
                 }
                 if ($pay_url === '') {
@@ -155,6 +157,14 @@ class payneteasyPayment extends waPayment implements waIPayment
                 $order->id, 
                 __FUNCTION__
             );
+        } finally {
+            // The end of the payment step: the card data leaves memory and the database
+            $card = [];
+            try {
+                $this->forgetCardData($order->id);
+            } catch (\Exception $e) {
+                $this->logger->error('payment > cannot clear card data: ' . $e->getMessage() . '; Order id: ' . $order->id);
+            }
         }
     }
 
@@ -217,20 +227,6 @@ class payneteasyPayment extends waPayment implements waIPayment
                 'required' => true,
                 'autocomplete' => 'off'
             );
-            $fields['cvv2'] = array(
-                'title' => 'CVC *',
-                'description' => '',
-                'class' => 'cvv2',
-                'id' => '',
-                'style' => '',
-                'size' => '',
-                'maxlength' => '4',
-                'minlength' => '3',
-                'placeholder' => '',
-                'control_type' => waHtmlControl::PASSWORD,
-                'required' => true,
-                'autocomplete' => 'cc-csc'
-            );
         }
 
         return parent::customFields($order) + $fields;
@@ -242,11 +238,58 @@ class payneteasyPayment extends waPayment implements waIPayment
      */
     private const CARD_PARAM_NAMES = [
         'payment_params_credit_card_number',
+        'payment_params_credit_card_last4',
         'payment_params_card_printed_name',
         'payment_params_expire_month',
         'payment_params_expire_year',
         'payment_params_cvv2',
     ];
+
+
+    /**
+     * Takes the card data of the submitted payment form into memory. Nothing is read from
+     * the order params: the full card number and the CVV are never taken from the database.
+     *
+     * @param mixed $payment_form_data
+     *
+     * @return array
+     */
+    private function takeCardData($payment_form_data): array
+    {
+        if ($this->payment_method != 'direct' || !is_array($payment_form_data)) {
+            return [];
+        }
+        $pick = static function (array $form, string $name): string {
+            $value = $form[$name] ?? $form['payment_params_' . $name] ?? '';
+            return is_scalar($value) ? trim((string)$value) : '';
+        };
+        return [
+            'credit_card_number' => preg_replace('/\D+/', '', $pick($payment_form_data, 'credit_card_number')),
+            'card_printed_name'  => $pick($payment_form_data, 'card_printed_name'),
+            'expire_month'       => $pick($payment_form_data, 'expire_month'),
+            'expire_year'        => $pick($payment_form_data, 'expire_year'),
+            'cvv2'               => $pick($payment_form_data, 'cvv2'),
+        ];
+    }
+
+
+    /**
+     * Stores only the last four digits of the card number as an order param.
+     *
+     * @param int    $order_id
+     * @param string $card_number
+     *
+     * @return void
+     */
+    private function storeCardLastFour($order_id, string $card_number): void
+    {
+        if (strlen($card_number) < 4) {
+            return;
+        }
+        (new shopOrderParamsModel())->set((int)$order_id, [
+            'payment_params_credit_card_last4' => substr($card_number, -4),
+        ]);
+    }
 
 
     /**
@@ -758,7 +801,7 @@ class payneteasyPayment extends waPayment implements waIPayment
      *
      * @return array Payment URL or the html of the 3-D Secure form.
      */
-    private function getPayUrl($order): array
+    private function getPayUrl($order, array $card = []): array
     {
         $this->setPayneteasyLogger();
 
@@ -776,27 +819,14 @@ class payneteasyPayment extends waPayment implements waIPayment
         // The order total already contains the tax, also when it is added on top of the prices
         $total = $order->total;
 
-        $order_params = $order->__get('params');
-
-        $payneteasy_card_number       = $order_params['payment_params_credit_card_number']??'';
-        $payneteasy_card_expiry_month = $order_params['payment_params_expire_month']??'';
-        $payneteasy_card_expiry_year  = $order_params['payment_params_expire_year']??'';
-        $payneteasy_card_name         = $order_params['payment_params_card_printed_name']??'';
-        $payneteasy_card_cvv          = $order_params['payment_params_cvv2']??'';
-
+        // The card data is passed in memory only; it is never read from the order params
         $card_data = [
-            'credit_card_number' => $payneteasy_card_number??'',
-            'card_printed_name' => $payneteasy_card_name??'',
-            'expire_month' => $payneteasy_card_expiry_month??'',
-            'expire_year' => $payneteasy_card_expiry_year??'',
-            'cvv2' => $payneteasy_card_cvv??'',
+            'credit_card_number' => $card['credit_card_number'] ?? '',
+            'card_printed_name' => $card['card_printed_name'] ?? '',
+            'expire_month' => $card['expire_month'] ?? '',
+            'expire_year' => $card['expire_year'] ?? '',
+            'cvv2' => $card['cvv2'] ?? '',
         ];
-
-        // Card data must not stay in the database: remove it before the request is sent,
-        // so it is gone even if the gateway call fails
-        if ($this->payment_method == 'direct') {
-            $this->forgetCardData($order->id);
-        }
 
         $notify_url = $this->getRelayUrl().'?transaction_result=result&app_id='.$this->app_id.'&merchant_id='.$this->merchant_id.'&order_id='.$order->id;
 
@@ -930,21 +960,25 @@ class payneteasyPayment extends waPayment implements waIPayment
         try {
             if (isset($request) && !empty($request)) {
 
-                // redirect_url and the callback URL from the settings carry app_id,
-                // merchant_id and type packed into ?params=<base64 json>
+                // redirect_url and the callback URL from the settings carry app_id, merchant_id and
+                // type packed into ?params=<base64 json>. Only these three keys are read from it.
+                // type is taken from the relay parameter only: PaynetEasy callbacks carry their own
+                // "type" field (sale/reversal/chargeback), which must never be used as the plugin type.
+                // app_id and merchant_id are filled from the relay parameter only when the request lacks them.
+                $relay = [];
                 if (isset($request['params']) && is_string($request['params'])) {
                     // the value is not urlencoded, so "+" from base64 arrives as a space
-                    $params = json_decode((string)base64_decode(strtr($request['params'], ' ', '+'), true), true);
-                    // Our own params take precedence: PaynetEasy callbacks carry their own
-                    // "type" field (sale/reversal/chargeback), which must not replace type=webhook
-                    if (is_array($params)) {
-                        foreach (['app_id', 'merchant_id', 'type'] as $key) {
-                            if (isset($params[$key]) && is_scalar($params[$key])) {
-                                $request[$key] = (string)$params[$key];
-                            }
-                        }
+                    $decoded = json_decode((string)base64_decode(strtr($request['params'], ' ', '+'), true), true);
+                    if (is_array($decoded)) {
+                        $relay = $decoded;
                     }
                 }
+                foreach (['app_id', 'merchant_id'] as $key) {
+                    if (!isset($request[$key]) && isset($relay[$key]) && is_scalar($relay[$key])) {
+                        $request[$key] = (string)$relay[$key];
+                    }
+                }
+                $request['type'] = (isset($relay['type']) && is_scalar($relay['type'])) ? (string)$relay['type'] : '';
 
                 $this->app_id = $request['app_id'] ?? '';
                 $this->merchant_id = $request['merchant_id'] ?? '';
