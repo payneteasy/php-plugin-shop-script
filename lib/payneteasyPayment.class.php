@@ -161,6 +161,10 @@ class payneteasyPayment extends waPayment implements waIPayment
 
     public function customFields(waOrder $order)
     {
+        // The checkout shows this form to every customer: the card data of orders left
+        // without payment is removed here too, not only when the next payment starts
+        $this->forgetStaleCardDataThrottled();
+
         $fields = array();
         if ($this->payment_method == 'direct') {
             $fields['credit_card_number'] = array(
@@ -290,6 +294,28 @@ class payneteasyPayment extends waPayment implements waIPayment
 
 
     /**
+     * Runs forgetStaleCardData() not more often than once a minute.
+     *
+     * @return void
+     */
+    private function forgetStaleCardDataThrottled(): void
+    {
+        try {
+            $dir = wa()->getTempPath('payneteasy', 'shop');
+            $mark = $dir . '/stale-card-cleanup';
+            if (is_file($mark) && time() - (int)@filemtime($mark) < 60) {
+                return;
+            }
+            waFiles::create($dir, true);
+            @touch($mark);
+            $this->forgetStaleCardData();
+        } catch (\Throwable $e) {
+            // The cleanup runs again when the next payment starts
+        }
+    }
+
+
+    /**
      * Widens payneteasy_payments.paynet_order_id to BIGINT UNSIGNED while the column is still INT.
      *
      * The lib/updates script does not run when the plugin is updated by replacing files without clearing
@@ -310,6 +336,35 @@ class payneteasyPayment extends waPayment implements waIPayment
             $this->ensureAttemptColumns();
         }
         $this->ensureFormColumns();
+        $this->ensureAmountColumns();
+    }
+
+
+    /**
+     * Adds the columns that keep the amount and currency sent to the gateway for an attempt.
+     * The check runs once: the result is stored in the plugin settings.
+     *
+     * @return void
+     */
+    private function ensureAmountColumns(): void
+    {
+        if ($this->getGeneralSettings('payments_amount')) {
+            return;
+        }
+
+        try {
+            $model = new waModel();
+            if (!$model->query("SHOW COLUMNS FROM `payneteasy_payments` LIKE 'redirect_url'")->fetchAssoc()) {
+                // The form columns are not there yet: the table is not converted
+                return;
+            }
+            if (!$model->query("SHOW COLUMNS FROM `payneteasy_payments` LIKE 'amount'")->fetchAssoc()) {
+                $model->exec("ALTER TABLE `payneteasy_payments` ADD `amount` DECIMAL(15,2) NULL, ADD `currency` CHAR(3) NULL");
+            }
+            $this->setGeneralSettings('payments_amount', 1);
+        } catch (waException $e) {
+            self::log($this->id, 'Cannot update payneteasy_payments: '.$e->getMessage());
+        }
     }
 
 
@@ -900,13 +955,21 @@ class payneteasyPayment extends waPayment implements waIPayment
             $this->ensureSchema();
             $model = new waModel();
             // Every attempt is kept: the customer may pay in an older tab
-            $sql = "INSERT INTO `payneteasy_payments` (`paynet_order_id`, `merchant_order_id`, `redirect_url`, `created`) VALUES (i:paynet_order_id, i:merchant_order_id, s:redirect_url, i:created)";
-            $model->exec($sql, [
+            $row = [
                 'paynet_order_id' => (int)$paynet_order_id,
                 'merchant_order_id' => (int)($merchant_order_id ?? $order->id),
                 'redirect_url' => substr(trim((string)($response['redirect-url'] ?? '')), 0, 1024),
                 'created' => time(),
-            ]);
+            ];
+            // The amount and currency of this attempt: an approved status is accepted only for them
+            if ($this->getGeneralSettings('payments_amount')) {
+                $sql = "INSERT INTO `payneteasy_payments` (`paynet_order_id`, `merchant_order_id`, `redirect_url`, `created`, `amount`, `currency`) VALUES (i:paynet_order_id, i:merchant_order_id, s:redirect_url, i:created, s:amount, s:currency)";
+                $row['amount'] = $data['amount'];
+                $row['currency'] = strtoupper(substr((string)$data['currency'], 0, 3));
+            } else {
+                $sql = "INSERT INTO `payneteasy_payments` (`paynet_order_id`, `merchant_order_id`, `redirect_url`, `created`) VALUES (i:paynet_order_id, i:merchant_order_id, s:redirect_url, i:created)";
+            }
+            $model->exec($sql, $row);
         }
 
         return $response;
@@ -1043,6 +1106,11 @@ class payneteasyPayment extends waPayment implements waIPayment
             $order_params = (new shopOrderParamsModel())->get($order_id);
             if (($order_params['payment_plugin'] ?? null) !== $this->id) {
                 throw new waPaymentException('Order is not paid with this payment plugin.');
+            }
+            // ... and only through the payment method (plugin instance) of the order:
+            // its settings and keys are the ones the payment was made with
+            if ((string)($order_params['payment_id'] ?? '') !== (string)$this->merchant_id) {
+                throw new waPaymentException('Order is not paid with this payment method.');
             }
 
             $order = waOrder::factory($order_by_id);
@@ -1372,7 +1440,9 @@ class payneteasyPayment extends waPayment implements waIPayment
         $model = new waModel();
         // All attempts of the order, newest first: an approved attempt wins,
         // then a processing one, otherwise the latest attempt
-        $sql = "SELECT paynet_order_id FROM `payneteasy_payments` WHERE merchant_order_id = i:order_id ORDER BY id DESC LIMIT 20";
+        $sql = $this->getGeneralSettings('payments_amount')
+            ? "SELECT paynet_order_id, amount, currency FROM `payneteasy_payments` WHERE merchant_order_id = i:order_id ORDER BY id DESC LIMIT 20"
+            : "SELECT paynet_order_id FROM `payneteasy_payments` WHERE merchant_order_id = i:order_id ORDER BY id DESC LIMIT 20";
         $attempts = $model->query($sql, ['order_id' => $order_id])->fetchAll();
         if (empty($attempts[0]['paynet_order_id'])) {
             throw new waPaymentException('PaynetEasy payment not found for order.');
@@ -1412,9 +1482,21 @@ class payneteasyPayment extends waPayment implements waIPayment
             if (isset($response['merchant-order-id']) && trim((string)$response['merchant-order-id']) !== (string)$order_id) {
                 continue;
             }
+            // ... and for this attempt
+            if (isset($response['paynet-order-id']) && trim((string)$response['paynet-order-id']) !== (string)$row['paynet_order_id']) {
+                continue;
+            }
 
             $status = trim((string)($response['status'] ?? ''));
             if ($status === 'approved') {
+                if (!$this->isAttemptAmount($row, $response)) {
+                    // Approved for another amount or currency: the order is not marked paid
+                    $this->logger->error(sprintf(
+                        __FUNCTION__ . ' > approved amount or currency differs from the attempt; Order id: %s',
+                        $order_id
+                    ));
+                    continue;
+                }
                 return $response;
             }
             if ($status === 'processing' && $processing === null) {
@@ -1429,6 +1511,30 @@ class payneteasyPayment extends waPayment implements waIPayment
     }
     
     
+    /**
+     * True when the gateway answer has the amount and currency sent for the attempt.
+     * Attempts started before these were stored are checked by the shop only.
+     *
+     * @param array $row      Attempt row of payneteasy_payments
+     * @param array $response Gateway status answer
+     *
+     * @return bool
+     */
+    private function isAttemptAmount(array $row, array $response): bool
+    {
+        if (!isset($row['amount']) || $row['amount'] === null || (string)$row['amount'] === '') {
+            return true;
+        }
+        $amount = trim((string)($response['amount'] ?? ''));
+        $currency = strtoupper(trim((string)($response['currency'] ?? '')));
+        if ($amount === '' || !is_numeric($amount)
+            || (int)round((float)$amount * 100) !== (int)round((float)$row['amount'] * 100)) {
+            return false;
+        }
+        return $currency === '' || (string)($row['currency'] ?? '') === '' || $currency === strtoupper((string)$row['currency']);
+    }
+
+
     /**
      * Runs after an exception is caught 
      *
