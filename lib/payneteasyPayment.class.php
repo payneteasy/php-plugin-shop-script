@@ -1360,13 +1360,16 @@ class payneteasyPayment extends waPayment implements waIPayment
         }
 
         $current_order_status = self::getTransaction($order->__get('params')['payment_transaction_id'] ?? []);
+        // An order without a transaction yet has no current state and type
+        $current_state = is_array($current_order_status) ? ($current_order_status['state'] ?? null) : null;
+        $current_type = is_array($current_order_status) ? ($current_order_status['type'] ?? null) : null;
         $app_payment_method = $order_status['method'];
         $transaction_data['state'] = $order_status['state'];
         $transaction_data['type'] = $order_status['type'];
 
         if (
-            $current_order_status['state'] !== $transaction_data['state'] &&
-            $current_order_status['type'] !== $transaction_data['type']
+            $current_state !== $transaction_data['state'] &&
+            $current_type !== $transaction_data['type']
         ) {
             // A repeated return or callback for the same gateway transaction reuses its record
             $known = self::getTransactionsByFields([
