@@ -31,7 +31,6 @@ class payneteasyPayment extends waPayment implements waIPayment
     /**
      * @var int Minutes during which the payment form of an unpaid attempt is shown again.
      */
-    private const FORM_REUSE_MINUTES = 10;
 
     /**
      * @var int Seconds during which the card form shown on the payment page can be sent.
@@ -159,11 +158,15 @@ class payneteasyPayment extends waPayment implements waIPayment
                     $view->assign('html', $status['html'] ?? '');
                 }
             } else {
-                // Payment form: while the form of the previous attempt still waits for the
-                // card, the customer gets that form again and no new sale is started.
+                // Payment form: while the previous attempt is still processing, no new sale
+                // is started (the customer could pay both): the form of that attempt is shown
+                // again, or the customer is asked to wait for its result.
                 $pay_url = ($has_payment && $remote_status === 'processing')
                     ? $this->getOpenFormUrl($order->id, $status)
                     : '';
+                if ($pay_url === '' && $has_payment && $remote_status === 'processing') {
+                    return $this->renderMessage($this->_w('The previous payment is still being processed. Please try again in a few minutes.'));
+                }
                 if ($pay_url === '') {
                     $response = $this->getPayUrl($order);
                     $pay_url = (string)($response['redirect-url'] ?? '');
@@ -505,8 +508,7 @@ class payneteasyPayment extends waPayment implements waIPayment
     /**
      * The payment form of the latest attempt, if it can still be used.
      *
-     * Only the form of the attempt the gateway reports as processing, started
-     * not more than FORM_REUSE_MINUTES ago.
+     * Only the form of the attempt the gateway reports as processing.
      *
      * @param int   $order_id
      * @param array $status_data Gateway status of the attempt in progress
@@ -527,8 +529,7 @@ class payneteasyPayment extends waPayment implements waIPayment
 
         $url = (string)($row['redirect_url'] ?? '');
         if ($url === '' || strpos($url, 'https://') !== 0
-            || (string)$row['paynet_order_id'] !== trim((string)($status_data['paynet-order-id'] ?? ''))
-            || time() - (int)$row['created'] > self::FORM_REUSE_MINUTES * 60) {
+            || (string)$row['paynet_order_id'] !== trim((string)($status_data['paynet-order-id'] ?? ''))) {
             return '';
         }
 
@@ -1048,11 +1049,15 @@ class payneteasyPayment extends waPayment implements waIPayment
                 if (isset($request['params']) && is_string($request['params'])) {
                     // the value is not urlencoded, so "+" from base64 arrives as a space
                     $params = json_decode((string)base64_decode(strtr($request['params'], ' ', '+'), true), true);
-                    // Our own params take precedence: PaynetEasy callbacks carry their own
-                    // "type" field (sale/reversal/chargeback), which must not replace type=webhook
+                    // "type" from our params takes precedence: PaynetEasy callbacks carry their own
+                    // "type" field (sale/reversal/chargeback), which must not replace type=webhook.
+                    // app_id and merchant_id of the address (used by the payments relay) are kept.
                     if (is_array($params)) {
                         foreach (['app_id', 'merchant_id', 'type'] as $key) {
-                            if (isset($params[$key]) && is_scalar($params[$key])) {
+                            if (!isset($params[$key]) || !is_scalar($params[$key])) {
+                                continue;
+                            }
+                            if ($key === 'type' || !isset($request[$key]) || $request[$key] === '') {
                                 $request[$key] = (string)$params[$key];
                             }
                         }
@@ -1531,18 +1536,18 @@ class payneteasyPayment extends waPayment implements waIPayment
                 'response' => $response
             ]);
 
-            // The gateway answers for any transaction id: use only answers for this order
-            if (isset($response['merchant-order-id']) && trim((string)$response['merchant-order-id']) !== (string)$order_id) {
+            // The gateway answers for any transaction id: use only answers that name this
+            // order and this attempt (an answer without them is not used)
+            if (trim((string)($response['merchant-order-id'] ?? '')) !== (string)$order_id) {
                 continue;
             }
-            // ... and for this attempt
-            if (isset($response['paynet-order-id']) && trim((string)$response['paynet-order-id']) !== (string)$row['paynet_order_id']) {
+            if (trim((string)($response['paynet-order-id'] ?? '')) !== (string)$row['paynet_order_id']) {
                 continue;
             }
 
             $status = trim((string)($response['status'] ?? ''));
             if ($status === 'approved') {
-                if (!$this->isAttemptAmount($row, $response)) {
+                if (!$this->isAttemptAmount($row, $response) || !$this->isOrderAmount($order_id, $response)) {
                     // Approved for another amount or currency: the money is taken, so the order
                     // is neither marked paid nor declined by an older attempt, and no new sale
                     // is started. The merchant checks the payment.
@@ -1566,6 +1571,30 @@ class payneteasyPayment extends waPayment implements waIPayment
     }
     
     
+    /**
+     * True when the approved amount and currency are the current total of the order.
+     * Also covers attempts started before their amount was stored.
+     *
+     * @param int   $order_id
+     * @param array $response Gateway status answer
+     *
+     * @return bool
+     */
+    private function isOrderAmount(int $order_id, array $response): bool
+    {
+        $order_row = (new shopOrderModel())->getById($order_id);
+        if (!$order_row) {
+            return false;
+        }
+        $amount = trim((string)($response['amount'] ?? ''));
+        $currency = strtoupper(trim((string)($response['currency'] ?? '')));
+
+        return $amount !== '' && is_numeric($amount)
+            && (int)round((float)$amount * 100) === (int)round((float)$order_row['total'] * 100)
+            && $currency !== '' && $currency === strtoupper((string)$order_row['currency']);
+    }
+
+
     /**
      * True when the gateway answer has the amount and currency sent for the attempt.
      * Attempts started before these were stored are checked by the shop only.
@@ -1614,8 +1643,12 @@ class payneteasyPayment extends waPayment implements waIPayment
             $e->getMessage(),
             $order_id ?: ''
         ), $context);
-        
-        throw $e;
+
+        // The details (e.g. a cURL error with the gateway host) stay in the log
+        if ($e instanceof waPaymentException) {
+            throw $e;
+        }
+        throw new waPaymentException($this->_w('The payment could not be processed. Please try again later or contact the store.'));
     }
     
     
