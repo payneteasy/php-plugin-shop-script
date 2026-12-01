@@ -33,6 +33,11 @@ class payneteasyPayment extends waPayment implements waIPayment
      */
     private const FORM_REUSE_MINUTES = 10;
 
+    /**
+     * @var int Seconds during which the card form shown on the payment page can be sent.
+     */
+    private const CARD_FORM_TTL = 3600;
+
     private ?string $order_id = null;
     private string $request_type;
     private PaynetEasyLogger $logger;
@@ -108,10 +113,31 @@ class payneteasyPayment extends waPayment implements waIPayment
 
             if ($this->payment_method == 'direct') {
                 if (!$has_payment) {
-                    // Card data is sent only once and is not stored after that
-                    $response = $this->getPayUrl($order);
-                    if (empty($response['paynet-order-id'])) {
-                        return $this->renderGatewayError($order->id, $response);
+                    // The card is entered on this page and sent back to it: it goes to the
+                    // gateway in this request and is never stored by the shop
+                    // Some pages of the shop do not pass the posted data: it is read from the request then
+                    $card_post = (array)$payment_form_data;
+                    if (!isset($card_post['payneteasy_card'])) {
+                        $card_post = (array)waRequest::post();
+                    }
+                    $card = $this->getSubmittedCard($card_post, (int)$order->id);
+                    if ($card === null) {
+                        return $this->renderCardForm((int)$order->id, isset($card_post['payneteasy_card']));
+                    }
+                    unset($card_post);
+
+                    // A repeated or parallel submit of the form must not start a second sale
+                    $order_lock = $this->lockOrder((int)$order->id);
+                    try {
+                        if ($this->getStoredPaynetOrderId($order->id) === null) {
+                            $response = $this->getPayUrl($order, $card);
+                            if (empty($response['paynet-order-id'])) {
+                                return $this->renderGatewayError($order->id, $response);
+                            }
+                        }
+                    } finally {
+                        unset($card);
+                        $this->unlockOrder($order_lock);
                     }
                 } elseif ($remote_status !== 'processing') {
                     return $this->renderMessage($this->_w('The payment was declined. Please contact the store to pay for the order.'));
@@ -165,84 +191,107 @@ class payneteasyPayment extends waPayment implements waIPayment
         // without payment is removed here too, not only when the next payment starts
         $this->forgetStaleCardDataThrottled();
 
-        $fields = array();
-        if ($this->payment_method == 'direct') {
-            $fields['credit_card_number'] = array(
-                'title' => 'Card Number *',
-                'description' => '',
-                'class' => 'credit_card_number',
-                'id' => '',
-                'style' => '',
-                'size' => '',
-                'maxlength' => '',
-                'placeholder' => '',
-                'control_type' => waHtmlControl::INPUT,
-                'required' => true,
-                'autocomplete' => 'cc-number'
-            );
-            $fields['card_printed_name'] = array(
-                'title' => 'Printed name *',
-                'description' => '',
-                'class' => 'card_printed_name',
-                'id' => '',
-                'style' => '',
-                'size' => '',
-                'maxlength' => '',
-                'placeholder' => 'Printed name',
-                'control_type' => waHtmlControl::INPUT,
-                'required' => true,
-                'autocomplete' => 'cc-name'
-            );
-            $fields['expire_month'] = array(
-                'title' => 'Expiry month *',
-                'description' => '',
-                'class' => 'expire_month',
-                'id' => '',
-                'style' => '',
-                'size' => '',
-                'maxlength' => '2',
-                'minlength' => '2',
-                'placeholder' => 'MM',
-                'control_type' => waHtmlControl::INPUT,
-                'required' => true,
-                'autocomplete' => 'off'
-            );
-            $fields['expire_year'] = array(
-                'title' => 'Expiry year *',
-                'description' => '',
-                'class' => 'expire_year',
-                'id' => '',
-                'style' => '',
-                'size' => '',
-                'maxlength' => '4',
-                'minlength' => '4',
-                'placeholder' => 'YYYY',
-                'control_type' => waHtmlControl::INPUT,
-                'required' => true,
-                'autocomplete' => 'off'
-            );
-            $fields['cvv2'] = array(
-                'title' => 'CVC *',
-                'description' => '',
-                'class' => 'cvv2',
-                'id' => '',
-                'style' => '',
-                'size' => '',
-                'maxlength' => '4',
-                'minlength' => '3',
-                'placeholder' => '',
-                'control_type' => waHtmlControl::PASSWORD,
-                'required' => true,
-                'autocomplete' => 'cc-csc'
-            );
-        }
-
-        return parent::customFields($order) + $fields;
+        // The card is not asked for at checkout: the shop would save the checkout
+        // fields with the order. It is entered on the payment page instead.
+        return parent::customFields($order);
     }
 
 
     /**
-     * Card fields collected by customFields(); Shop-Script stores them as order params
+     * Shows the card form of a direct payment. The form is sent back to the same page,
+     * where the shop passes it to payment().
+     *
+     * @param int  $order_id
+     * @param bool $invalid  TRUE if the card sent before was not accepted
+     *
+     * @return string
+     */
+    private function renderCardForm(int $order_id, bool $invalid): string
+    {
+        $ts = time();
+        $view = wa()->getView();
+        $view->assign('card_form', [
+            'token'   => $ts . '.' . $this->cardFormToken($order_id, $ts),
+            'error'   => $invalid ? $this->_w('Check the card details and try again.') : '',
+            'number'  => $this->_w('Card number'),
+            'name'    => $this->_w('Name on the card'),
+            'month'   => $this->_w('Expiry month'),
+            'year'    => $this->_w('Expiry year'),
+            'cvv'     => 'CVC/CVV',
+            'button'  => $this->_w('Pay'),
+        ]);
+        $view->assign('payment_method', 'card_form');
+        return $view->fetch($this->path . '/templates/payment.html');
+    }
+
+
+    /**
+     * Signature of the card form of the order, issued at $ts.
+     *
+     * @param int $order_id
+     * @param int $ts
+     *
+     * @return string
+     */
+    private function cardFormToken(int $order_id, int $ts): string
+    {
+        return hash_hmac('sha256', 'card-form:' . $this->merchant_id . ':' . $order_id . ':' . $ts, (string)$this->control_key);
+    }
+
+
+    /**
+     * The card sent with the card form of this order, checked and normalized.
+     *
+     * @param array $data     Data posted to the payment page
+     * @param int   $order_id
+     *
+     * @return array|null The card for the sale request, NULL if no valid card was sent
+     */
+    private function getSubmittedCard(array $data, int $order_id): ?array
+    {
+        $token = $data['payneteasy_card'] ?? null;
+        if (!is_string($token) || !preg_match('/^([0-9]{1,12})\.([0-9a-f]{64})$/', $token, $m)) {
+            return null;
+        }
+        $age = time() - (int)$m[1];
+        if ($age < 0 || $age > self::CARD_FORM_TTL || !hash_equals($this->cardFormToken($order_id, (int)$m[1]), $m[2])) {
+            return null;
+        }
+
+        $value = function ($name) use ($data): string {
+            return isset($data[$name]) && is_scalar($data[$name]) ? trim((string)$data[$name]) : '';
+        };
+        $number = preg_replace('/[\s-]+/', '', $value('credit_card_number'));
+        $name   = preg_replace('/\s+/', ' ', $value('card_printed_name'));
+        $month  = $value('expire_month');
+        $year   = $value('expire_year');
+        $cvv    = $value('cvv2');
+
+        if (strlen($year) === 2 && ctype_digit($year)) {
+            $year = '20' . $year;
+        }
+        if (!preg_match('/^[0-9]{12,19}$/', $number)
+            || !preg_match('/^(0?[1-9]|1[0-2])$/', $month)
+            || !preg_match('/^20[0-9]{2}$/', $year)
+            || !preg_match('/^[0-9]{3,4}$/', $cvv)
+            || $name === '' || mb_strlen($name) > 128) {
+            return null;
+        }
+
+        return [
+            'credit_card_number' => $number,
+            'card_printed_name'  => $name,
+            'expire_month'       => str_pad($month, 2, '0', STR_PAD_LEFT),
+            'expire_year'        => $year,
+            'cvv2'               => $cvv,
+        ];
+    }
+
+
+
+    /**
+     * Card fields that versions before 1.3.0 collected at checkout; Shop-Script stored them
+     * as order params. They are still removed from orders placed before the update.
      */
     private const CARD_PARAM_NAMES = [
         'payment_params_credit_card_number',
@@ -813,7 +862,7 @@ class payneteasyPayment extends waPayment implements waIPayment
      *
      * @return array Payment URL or the html of the 3-D Secure form.
      */
-    private function getPayUrl($order): array
+    private function getPayUrl($order, array $card = []): array
     {
         $this->setPayneteasyLogger();
 
@@ -831,20 +880,12 @@ class payneteasyPayment extends waPayment implements waIPayment
         // The order total already contains the tax, also when it is added on top of the prices
         $total = $order->total;
 
-        $order_params = $order->__get('params');
-
-        $payneteasy_card_number       = $order_params['payment_params_credit_card_number']??'';
-        $payneteasy_card_expiry_month = $order_params['payment_params_expire_month']??'';
-        $payneteasy_card_expiry_year  = $order_params['payment_params_expire_year']??'';
-        $payneteasy_card_name         = $order_params['payment_params_card_printed_name']??'';
-        $payneteasy_card_cvv          = $order_params['payment_params_cvv2']??'';
-
         $card_data = [
-            'credit_card_number' => $payneteasy_card_number??'',
-            'card_printed_name' => $payneteasy_card_name??'',
-            'expire_month' => $payneteasy_card_expiry_month??'',
-            'expire_year' => $payneteasy_card_expiry_year??'',
-            'cvv2' => $payneteasy_card_cvv??'',
+            'credit_card_number' => (string)($card['credit_card_number'] ?? ''),
+            'card_printed_name'  => (string)($card['card_printed_name'] ?? ''),
+            'expire_month'       => (string)($card['expire_month'] ?? ''),
+            'expire_year'        => (string)($card['expire_year'] ?? ''),
+            'cvv2'               => (string)($card['cvv2'] ?? ''),
         ];
 
         // Card data must not stay in the database: remove it before the request is sent,
