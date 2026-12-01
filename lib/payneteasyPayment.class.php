@@ -38,6 +38,11 @@ class payneteasyPayment extends waPayment implements waIPayment
      */
     private const CARD_FORM_TTL = 3600;
 
+    /**
+     * Status of an attempt approved for another amount or currency: the order is left unchanged.
+     */
+    private const STATUS_AMOUNT_MISMATCH = 'amount_mismatch';
+
     private ?string $order_id = null;
     private string $request_type;
     private PaynetEasyLogger $logger;
@@ -103,6 +108,10 @@ class payneteasyPayment extends waPayment implements waIPayment
             if ($has_payment) {
                 $status = $this->getPaymentStatusData($order->id);
                 $remote_status = trim((string)($status['status'] ?? ''));
+            }
+
+            if ($remote_status === self::STATUS_AMOUNT_MISMATCH) {
+                return $this->renderMessage($this->_w('The payment is being checked. Please contact the store.'));
             }
 
             if ($remote_status === 'approved') {
@@ -1534,12 +1543,14 @@ class payneteasyPayment extends waPayment implements waIPayment
             $status = trim((string)($response['status'] ?? ''));
             if ($status === 'approved') {
                 if (!$this->isAttemptAmount($row, $response)) {
-                    // Approved for another amount or currency: the order is not marked paid
+                    // Approved for another amount or currency: the money is taken, so the order
+                    // is neither marked paid nor declined by an older attempt, and no new sale
+                    // is started. The merchant checks the payment.
                     $this->logger->error(sprintf(
                         __FUNCTION__ . ' > approved amount or currency differs from the attempt; Order id: %s',
                         $order_id
                     ));
-                    continue;
+                    return ['status' => self::STATUS_AMOUNT_MISMATCH] + $response;
                 }
                 return $response;
             }
