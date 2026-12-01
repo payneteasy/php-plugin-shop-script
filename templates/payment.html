@@ -1,3 +1,20 @@
+{if $payment_method == 'card_form'}
+<form method="post" action="" class="payneteasy-card-form" autocomplete="on">
+    {if $card_form.error}<p class="payneteasy-card-error" style="color:#c00">{$card_form.error|escape}</p>{/if}
+    <input type="hidden" name="payneteasy_card" value="{$card_form.token|escape}">
+    <p><label>{$card_form.number|escape}<br>
+        <input type="text" name="credit_card_number" inputmode="numeric" autocomplete="cc-number" pattern="[0-9 \-]{ldelim}12,23{rdelim}" maxlength="23" required></label></p>
+    <p><label>{$card_form.name|escape}<br>
+        <input type="text" name="card_printed_name" autocomplete="cc-name" maxlength="128" required></label></p>
+    <p><label>{$card_form.month|escape}<br>
+        <input type="text" name="expire_month" inputmode="numeric" autocomplete="cc-exp-month" placeholder="MM" pattern="[0-9]{ldelim}1,2{rdelim}" maxlength="2" size="3" required></label></p>
+    <p><label>{$card_form.year|escape}<br>
+        <input type="text" name="expire_year" inputmode="numeric" autocomplete="cc-exp-year" placeholder="YYYY" pattern="[0-9]{ldelim}2,4{rdelim}" maxlength="4" size="5" required></label></p>
+    <p><label>{$card_form.cvv|escape}<br>
+        <input type="password" name="cvv2" inputmode="numeric" autocomplete="cc-csc" pattern="[0-9]{ldelim}3,4{rdelim}" maxlength="4" size="5" required></label></p>
+    <p><button type="submit">{$card_form.button|escape}</button></p>
+</form>
+{/if}
 
 {if $payment_method == 'form'}
 {if $auto_submit && $form_url}
