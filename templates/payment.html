@@ -29,7 +29,21 @@
 <button onclick="document.location.href = '{$form_url|escape:'javascript'|escape:'html'}'">{$form_btn}</button>
 {/if}
 {if $payment_method == 'direct' && $three_d_secure}
+{if $html}
 {$html}
+{else}
+{* The bank page is not ready yet: the result address checks the payment again *}
+<i class="icon16 loading"></i> <em>{$form_desc}</em>
+<br /><br />
+{if $form_url}
+<script type="text/javascript">
+    setTimeout(function() {
+        document.location.href = '{$form_url|escape:'javascript'}';
+    }, 3000);
+</script>
+{/if}
+<button onclick="document.location.href = '{$form_url|escape:'javascript'|escape:'html'}'">{$form_btn}</button>
+{/if}
 {/if}
 {if $payment_method == 'direct' && !$three_d_secure}
 <i class="icon16 loading"></i> <em>{$form_desc}</em>

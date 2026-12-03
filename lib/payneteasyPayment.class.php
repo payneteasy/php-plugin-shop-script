@@ -42,6 +42,18 @@ class payneteasyPayment extends waPayment implements waIPayment
      */
     private const STATUS_AMOUNT_MISMATCH = 'amount_mismatch';
 
+    /**
+     * Status of the order when an attempt got no usable answer from the gateway and
+     * no attempt is approved or in progress: the order is left unchanged and no new sale starts.
+     */
+    private const STATUS_UNKNOWN = 'unknown';
+
+    /**
+     * Requests that may ask the gateway, per client address and period (seconds).
+     */
+    private const CLIENT_LIMIT = 60;
+    private const CLIENT_PERIOD = 600;
+
     private ?string $order_id = null;
     private string $request_type;
     private PaynetEasyLogger $logger;
@@ -111,6 +123,11 @@ class payneteasyPayment extends waPayment implements waIPayment
 
             if ($remote_status === self::STATUS_AMOUNT_MISMATCH) {
                 return $this->renderMessage($this->_w('The payment is being checked. Please contact the store.'));
+            }
+
+            if ($remote_status === self::STATUS_UNKNOWN) {
+                // The result of an earlier attempt is not known: no new sale now
+                return $this->renderMessage($this->_w('The payment cannot be checked now. Please try again in a few minutes.'));
             }
 
             if ($remote_status === 'approved') {
@@ -548,6 +565,9 @@ class payneteasyPayment extends waPayment implements waIPayment
      */
     private function syncApprovedOrder($order_id, array $status_data): void
     {
+        // The server callback may mark the order paid at the same time: the paid state
+        // is read and changed under the lock of the order
+        $order_lock = $this->lockOrder((int)$order_id);
         try {
             $order_row = (new shopOrderModel())->getById((int)$order_id);
             if ($order_row && empty($order_row['paid_date'])) {
@@ -559,6 +579,8 @@ class payneteasyPayment extends waPayment implements waIPayment
                 $e->getMessage(),
                 $order_id
             ));
+        } finally {
+            $this->unlockOrder($order_lock);
         }
     }
 
@@ -1171,6 +1193,19 @@ class payneteasyPayment extends waPayment implements waIPayment
             $order = waOrder::factory($order_by_id);
             $is_paid = !empty($order_by_id['paid_date']);
 
+            // Anyone can open this address: a request that is not a signed gateway
+            // notification asks the gateway only within a limit per client address
+            if (!$this->isSignedCallback($request, $order_id) && !$this->mayAskGateway()) {
+                $this->logger->error(__FUNCTION__ . ' > too many requests from the client address; Order id: ' . $order_id);
+                if ($this->request_type === 'webhook' || $this->isGatewayCallback($request)) {
+                    wa()->getResponse()->setStatus(429);
+                    wa()->getResponse()->sendHeaders();
+                    echo 'busy';
+                    return array('template' => false);
+                }
+                return $this->renderWaitPage();
+            }
+
             $status_data = $this->getPaymentStatusData($order_id);
 
             // The customer is waiting on this request (return from the payment form or a click
@@ -1208,8 +1243,19 @@ class payneteasyPayment extends waPayment implements waIPayment
                 $this->logger->error(__FUNCTION__ . ' > cannot remove stale card data: ' . $e->getMessage());
             }
 
+            // The payment is not final yet (or cannot be checked now): the customer gets
+            // a page that checks again, not the success page of a paid order
+            $is_callback = $this->request_type === 'webhook' || $this->isGatewayCallback($request);
+            $mismatch = trim((string)($status_data['status'] ?? '')) === self::STATUS_AMOUNT_MISMATCH;
+            $final = $mismatch || in_array($transaction_data['state'] ?? null, [self::STATE_CAPTURED, self::STATE_AUTH, self::STATE_DECLINED, self::STATE_CANCELED, self::STATE_REFUNDED], true);
+            // A payment for another amount is not a success: the merchant checks it
+            $failed = $mismatch || in_array($transaction_data['state'] ?? null, [self::STATE_DECLINED, self::STATE_CANCELED], true);
+            if (!$is_callback && !$final && !$is_paid && empty($order_by_id['paid_date'])) {
+                return $this->renderWaitPage();
+            }
+
             if ($this->request_type === 'return') {
-                if (($transaction_data['state'] ?? null) == self::STATE_DECLINED || ($transaction_data['state'] ?? null) == self::STATE_CANCELED) {
+                if ($failed) {
                     $url = $this->getAdapter()->getBackUrl(waAppPayment::URL_FAIL, $transaction_data);
                 } else {
                     $url = $this->getAdapter()->getBackUrl(waAppPayment::URL_SUCCESS, $transaction_data);
@@ -1225,7 +1271,7 @@ class payneteasyPayment extends waPayment implements waIPayment
                 echo 'OK';
                 return array('template' => false);
             }
-            if (($transaction_data['state'] ?? null) == self::STATE_DECLINED || ($transaction_data['state'] ?? null) == self::STATE_CANCELED) {
+            if ($failed) {
                 $url = $this->getAdapter()->getBackUrl(waAppPayment::URL_FAIL, $transaction_data);
             } else {
                 $url = $this->getAdapter()->getBackUrl(waAppPayment::URL_SUCCESS, $transaction_data);
@@ -1512,6 +1558,7 @@ class payneteasyPayment extends waPayment implements waIPayment
 
         $latest = null;
         $processing = null;
+        $unusable = false;
 
         foreach ($attempts as $row) {
             $data = [
@@ -1538,10 +1585,10 @@ class payneteasyPayment extends waPayment implements waIPayment
 
             // The gateway answers for any transaction id: use only answers that name this
             // order and this attempt (an answer without them is not used)
-            if (trim((string)($response['merchant-order-id'] ?? '')) !== (string)$order_id) {
-                continue;
-            }
-            if (trim((string)($response['paynet-order-id'] ?? '')) !== (string)$row['paynet_order_id']) {
+            if (trim((string)($response['merchant-order-id'] ?? '')) !== (string)$order_id
+                || trim((string)($response['paynet-order-id'] ?? '')) !== (string)$row['paynet_order_id']) {
+                // This attempt cannot be judged now: an older declined attempt must not decide
+                $unusable = true;
                 continue;
             }
 
@@ -1567,7 +1614,82 @@ class payneteasyPayment extends waPayment implements waIPayment
             }
         }
 
-        return $processing ?? $latest ?? [];
+        if ($processing !== null) {
+            return $processing;
+        }
+        if ($unusable || $latest === null) {
+            return ['status' => self::STATUS_UNKNOWN];
+        }
+        return $latest;
+    }
+
+    /**
+     * TRUE for a gateway notification of the order signed with the merchant key:
+     * sha1(status + orderid + client_orderid + key).
+     */
+    private function isSignedCallback(array $request, int $order_id): bool
+    {
+        $field = function (string $name) use ($request): string {
+            return isset($request[$name]) && is_scalar($request[$name]) ? trim((string)$request[$name]) : '';
+        };
+        $key = (string)$this->control_key;
+
+        return $key !== '' && $field('status') !== '' && $field('orderid') !== ''
+            && $field('client_orderid') === (string)$order_id
+            && hash_equals(sha1($field('status') . $field('orderid') . $field('client_orderid') . $key), strtolower($field('control')));
+    }
+
+    /**
+     * Counts a request that may ask the gateway, per client address: FALSE when the
+     * address has made CLIENT_LIMIT such requests in CLIENT_PERIOD seconds. There is
+     * no limit per order: an outsider must not block the customer of the order.
+     */
+    private function mayAskGateway(): bool
+    {
+        try {
+            $dir = wa()->getTempPath('payneteasy', 'shop');
+            waFiles::create($dir, true);
+            $handle = @fopen($dir . '/client-' . hash('sha256', (string)($_SERVER['REMOTE_ADDR'] ?? '')), 'c+');
+            if (!$handle || !flock($handle, LOCK_EX)) {
+                return true;
+            }
+            $data = json_decode((string)stream_get_contents($handle), true);
+            $now = time();
+            if (!is_array($data) || !isset($data['start'], $data['count']) || $now - (int)$data['start'] >= self::CLIENT_PERIOD) {
+                $data = ['start' => $now, 'count' => 0];
+            }
+            $allowed = (int)$data['count'] < self::CLIENT_LIMIT;
+            if ($allowed) {
+                $data['count'] = (int)$data['count'] + 1;
+                ftruncate($handle, 0);
+                rewind($handle);
+                fwrite($handle, json_encode($data));
+                fflush($handle);
+            }
+            flock($handle, LOCK_UN);
+            fclose($handle);
+            return $allowed;
+        } catch (\Throwable $e) {
+            // Without the counter file the requests are not limited
+            return true;
+        }
+    }
+
+    /**
+     * Page for a payment that is not final yet: it opens the same address again later.
+     *
+     * @return array
+     */
+    private function renderWaitPage(): array
+    {
+        header('Content-Type: text/html; charset=utf-8');
+        header('Cache-Control: no-store');
+        echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="10">'
+            . '<title>' . htmlspecialchars($this->_w('Payment is being processed'), ENT_QUOTES, 'UTF-8') . '</title></head><body>'
+            . '<p>' . htmlspecialchars($this->_w('The payment is being processed. This page is updated automatically. Please do not pay again.'), ENT_QUOTES, 'UTF-8') . '</p>'
+            . '</body></html>';
+
+        return array('template' => false);
     }
     
     
