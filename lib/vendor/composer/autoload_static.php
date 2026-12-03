@@ -15,10 +15,6 @@ class ComposerStaticInitcaf3173d44ada2237e71147ec5445757
         array (
             'Payneteasy\\' => 7,
         ),
-        'S' => 
-        array (
-            'Symfony\\Component\\Dotenv\\' => 25,
-        ),
     );
 
     public static $prefixDirsPsr4 = array (
@@ -26,21 +22,10 @@ class ComposerStaticInitcaf3173d44ada2237e71147ec5445757
         array (
             0 => __DIR__ . '/../..' . '/src',
         ),
-        'Symfony\\Component\\Dotenv\\' => 
-        array (
-            0 => __DIR__ . '/..' . '/symfony/dotenv',
-        ),
     );
 
     public static $classMap = array (
         'Composer\\InstalledVersions' => __DIR__ . '/..' . '/composer/InstalledVersions.php',
-        'Symfony\\Component\\Dotenv\\Command\\DebugCommand' => __DIR__ . '/..' . '/symfony/dotenv/Command/DebugCommand.php',
-        'Symfony\\Component\\Dotenv\\Command\\DotenvDumpCommand' => __DIR__ . '/..' . '/symfony/dotenv/Command/DotenvDumpCommand.php',
-        'Symfony\\Component\\Dotenv\\Dotenv' => __DIR__ . '/..' . '/symfony/dotenv/Dotenv.php',
-        'Symfony\\Component\\Dotenv\\Exception\\ExceptionInterface' => __DIR__ . '/..' . '/symfony/dotenv/Exception/ExceptionInterface.php',
-        'Symfony\\Component\\Dotenv\\Exception\\FormatException' => __DIR__ . '/..' . '/symfony/dotenv/Exception/FormatException.php',
-        'Symfony\\Component\\Dotenv\\Exception\\FormatExceptionContext' => __DIR__ . '/..' . '/symfony/dotenv/Exception/FormatExceptionContext.php',
-        'Symfony\\Component\\Dotenv\\Exception\\PathException' => __DIR__ . '/..' . '/symfony/dotenv/Exception/PathException.php',
         'Payneteasy\\Classes\\Api\\PaynetApi' => __DIR__ . '/../..' . '/src/Classes/Api/PaynetApi.php',
         'Payneteasy\\Classes\\Common\\Request' => __DIR__ . '/../..' . '/src/Classes/Common/Request.php',
         'Payneteasy\\Classes\\Common\\PaynetEasyLogger' => __DIR__ . '/../..' . '/src/Classes/Common/PaynetEasyLogger.php',

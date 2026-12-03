@@ -7,5 +7,4 @@ $baseDir = dirname($vendorDir);
 
 return array(
     'Payneteasy\\' => array($baseDir . '/src'),
-    'Symfony\\Component\\Dotenv\\' => array($vendorDir . '/symfony/dotenv'),
 );
