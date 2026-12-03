@@ -28,14 +28,5 @@
             'aliases' => array(),
             'dev_requirement' => false,
         ),
-        'symfony/dotenv' => array(
-            'pretty_version' => 'v5.4.35',
-            'version' => '5.4.35.0',
-            'reference' => '4de488440104b99d2e7c0717ee432e760b061e32',
-            'type' => 'library',
-            'install_path' => __DIR__ . '/../symfony/dotenv',
-            'aliases' => array(),
-            'dev_requirement' => false,
-        ),
     ),
 );

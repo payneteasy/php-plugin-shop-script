@@ -145,7 +145,8 @@ class payneteasyPayment extends waPayment implements waIPayment
                     if (!isset($card_post['payneteasy_card'])) {
                         $card_post = (array)waRequest::post();
                     }
-                    $card = $this->getSubmittedCard($card_post, (int)$order->id);
+                    // A card sent over http is not used
+                    $card = waRequest::isHttps() ? $this->getSubmittedCard($card_post, (int)$order->id) : null;
                     if ($card === null) {
                         return $this->renderCardForm((int)$order->id, isset($card_post['payneteasy_card']));
                     }
@@ -237,6 +238,11 @@ class payneteasyPayment extends waPayment implements waIPayment
      */
     private function renderCardForm(int $order_id, bool $invalid): string
     {
+        // The card is entered only on an https page
+        if (!waRequest::isHttps()) {
+            return $this->renderMessage($this->_w('Card payment needs a secure (https) connection.'));
+        }
+
         $ts = time();
         $view = wa()->getView();
         $view->assign('card_form', [
@@ -518,7 +524,8 @@ class payneteasyPayment extends waPayment implements waIPayment
             ['order_id' => (int)$order_id]
         )->fetchField('paynet_order_id');
 
-        return $paynet_order_id ? (int)$paynet_order_id : null;
+        // 0 is a card sale without an answer: it is an attempt too
+        return ($paynet_order_id !== false && $paynet_order_id !== null) ? (int)$paynet_order_id : null;
     }
 
 
@@ -1004,13 +1011,24 @@ class payneteasyPayment extends waPayment implements waIPayment
                 $this->endpoint_id
             );
         } elseif ($this->payment_method == 'direct') {
-            $response = $this->getPaynetApi()->saleDirect(
-                $data,
-                $this->payment_method,
-                $this->sandbox,
-                $action_url,
-                $this->endpoint_id
-            );
+            try {
+                $response = $this->getPaynetApi()->saleDirect(
+                    $data,
+                    $this->payment_method,
+                    $this->sandbox,
+                    $action_url,
+                    $this->endpoint_id
+                );
+            } catch (\Exception $e) {
+                // No answer to the card sale: the card may have been charged. The attempt
+                // is kept without a gateway id, so no new sale is sent for the order;
+                // a signed gateway notification can still bring the id.
+                (new waModel())->exec(
+                    "INSERT INTO `payneteasy_payments` (`paynet_order_id`, `merchant_order_id`, `created`) VALUES (0, i:merchant_order_id, i:created)",
+                    ['merchant_order_id' => (int)$order->id, 'created' => time()]
+                );
+                throw $e;
+            }
         }
 
         // Logging output
@@ -1103,7 +1121,7 @@ class payneteasyPayment extends waPayment implements waIPayment
                 $e, 
                 null, 
                 __FUNCTION__, [
-                'Request data' => $request
+                'Request data' => self::requestLogFields($request)
             ]);
         }
     }
@@ -1206,6 +1224,9 @@ class payneteasyPayment extends waPayment implements waIPayment
                 return $this->renderWaitPage();
             }
 
+            // A signed notification may bring the gateway id of a card sale whose answer was lost
+            $this->adoptCallbackAttempt($order_id, $request);
+
             $status_data = $this->getPaymentStatusData($order_id);
 
             // The customer is waiting on this request (return from the payment form or a click
@@ -1303,7 +1324,7 @@ class payneteasyPayment extends waPayment implements waIPayment
                 $e, 
                 $this->order_id??$request['order_id'],
                 __FUNCTION__, [
-                'Request data' => $request
+                'Request data' => self::requestLogFields($request)
             ]);
         }
     }
@@ -1548,7 +1569,7 @@ class payneteasyPayment extends waPayment implements waIPayment
             ? "SELECT paynet_order_id, amount, currency FROM `payneteasy_payments` WHERE merchant_order_id = i:order_id ORDER BY id DESC LIMIT 20"
             : "SELECT paynet_order_id FROM `payneteasy_payments` WHERE merchant_order_id = i:order_id ORDER BY id DESC LIMIT 20";
         $attempts = $model->query($sql, ['order_id' => $order_id])->fetchAll();
-        if (empty($attempts[0]['paynet_order_id'])) {
+        if (!isset($attempts[0]['paynet_order_id'])) {
             throw new waPaymentException('PaynetEasy payment not found for order.');
         }
 
@@ -1561,6 +1582,12 @@ class payneteasyPayment extends waPayment implements waIPayment
         $unusable = false;
 
         foreach ($attempts as $row) {
+            // A card sale without an answer: there is no gateway id to ask about
+            if ((string)$row['paynet_order_id'] === '0') {
+                $unusable = true;
+                continue;
+            }
+
             $data = [
                 'login' => $this->login,
                 'client_orderid' => (string)$order_id,
@@ -1637,6 +1664,46 @@ class payneteasyPayment extends waPayment implements waIPayment
         return $key !== '' && $field('status') !== '' && $field('orderid') !== ''
             && $field('client_orderid') === (string)$order_id
             && hash_equals(sha1($field('status') . $field('orderid') . $field('client_orderid') . $key), strtolower($field('control')));
+    }
+
+    /**
+     * Takes the gateway id from a signed gateway notification for a card sale of the
+     * order whose answer was lost, after a status request confirms it belongs to the order.
+     */
+    private function adoptCallbackAttempt(int $order_id, array $request): void
+    {
+        $paynet_order_id = isset($request['orderid']) && is_scalar($request['orderid']) ? trim((string)$request['orderid']) : '';
+        if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynet_order_id) || !$this->isSignedCallback($request, $order_id)
+            || $this->getStoredPaynetOrderId($order_id) !== 0) {
+            return;
+        }
+
+        $data = ['login' => $this->login, 'client_orderid' => (string)$order_id, 'orderid' => $paynet_order_id];
+        $data['control'] = $this->signStatusRequest($data, $this->login, $this->control_key);
+        $response = $this->getPaynetApi()->status(
+            $data,
+            $this->payment_method,
+            $this->sandbox,
+            $this->sandbox ? $this->sandbox_url : $this->live_url,
+            $this->endpoint_id
+        );
+        if (trim((string)($response['merchant-order-id'] ?? '')) === (string)$order_id
+            && trim((string)($response['paynet-order-id'] ?? '')) === $paynet_order_id) {
+            (new waModel())->exec(
+                "UPDATE `payneteasy_payments` SET `paynet_order_id` = s:paynet_order_id WHERE merchant_order_id = i:merchant_order_id AND paynet_order_id = 0",
+                ['paynet_order_id' => $paynet_order_id, 'merchant_order_id' => $order_id]
+            );
+        }
+    }
+
+    /**
+     * The fields of a request that go to the error log: the ids and the status,
+     * without the signature, the return token or any customer data.
+     */
+    private static function requestLogFields($request): array
+    {
+        $fields = ['transaction_result', 'app_id', 'merchant_id', 'order_id', 'status', 'orderid', 'client_orderid', 'merchant_order', 'type'];
+        return is_array($request) ? array_intersect_key($request, array_flip($fields)) : [];
     }
 
     /**
