@@ -52,6 +52,12 @@ class PaynetApi extends Request
         // A gateway address saved without the final slash still names the right host
         $action_url = rtrim((string) $action_url, '/') . '/';
         $curl = curl_init($action_url.$this->url.$action);
+        if ($curl === false) {
+            throw new PayneteasyException('Cannot start the request', [
+                'response' => 0,
+                'request_sent' => false,
+            ]);
+        }
 
         curl_setopt_array($curl, array
         (
@@ -70,30 +76,46 @@ class PaynetApi extends Request
 
         $response = curl_exec($curl);
 
+        $error_message = '';
+        $error_code = 0;
+        $http_code = (int) curl_getinfo($curl, CURLINFO_HTTP_CODE);
+        // Whether the request could have reached the gateway: the connection was set up
+        // (TLS finished) or request bytes were sent. A refusal by the gateway (HTTP 4xx)
+        // means that the request was not accepted. 5xx or an empty answer: it may have been.
+        $sent = curl_getinfo($curl, CURLINFO_APPCONNECT_TIME) > 0 || curl_getinfo($curl, CURLINFO_REQUEST_SIZE) > 0;
+
         if(curl_errno($curl))
         {
             $error_message  = 'Error occurred: ' . curl_error($curl);
             $error_code     = curl_errno($curl);
         }
-        elseif(curl_getinfo($curl, CURLINFO_HTTP_CODE) != 200)
+        elseif($http_code != 200)
         {
-            $error_code     = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+            $error_code     = $http_code;
             $error_message  = "Error occurred. HTTP code: '{$error_code}'";
+            if (in_array($http_code, [301, 302, 303, 307, 308, 400, 401, 403, 404, 405, 411, 413, 414, 429], true)) {
+                $sent = false;
+            }
         }
 
-        curl_close($curl);
+        // curl_close() does nothing since PHP 8.0 and is deprecated since 8.5
+        if (PHP_VERSION_ID < 80000) {
+            curl_close($curl);
+        }
 
         if (!empty($error_message))
         {
             throw new PayneteasyException($error_message, [
-                'response' => $error_code
+                'response' => $error_code,
+                'request_sent' => $sent,
             ]);
         }
 
         if(empty($response))
         {
             throw new PayneteasyException('Host response is empty', [
-                'response' => $response
+                'response' => $response,
+                'request_sent' => $sent,
             ]);
         }
 
