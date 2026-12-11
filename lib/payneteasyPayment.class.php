@@ -187,7 +187,8 @@ class payneteasyPayment extends waPayment implements waIPayment
                 }
                 if ($pay_url === '') {
                     $response = $this->getPayUrl($order);
-                    $pay_url = (string)($response['redirect-url'] ?? '');
+                    // A form without a gateway id could not be tracked: it is not shown
+                    $pay_url = ((int)($response['paynet-order-id'] ?? 0) > 0) ? (string)($response['redirect-url'] ?? '') : '';
                 }
                 if ($pay_url === '') {
                     // Without a form URL the page would reload itself forever and resend the request
@@ -204,7 +205,7 @@ class payneteasyPayment extends waPayment implements waIPayment
             $view->assign('form_btn', $this->_w('Go to the payment form, to the bank page'));
             return $view->fetch($this->path . '/templates/payment.html');
             
-        } catch (\Exception | waException | waPaymentException | PaynetEasyException $e) {
+        } catch (\Throwable $e) {
             // Handle exception and log error
             $this->executeErrorScenario(
                 $e, 
@@ -580,7 +581,7 @@ class payneteasyPayment extends waPayment implements waIPayment
             if ($order_row && empty($order_row['paid_date'])) {
                 $this->changeStatus($status_data, [], waOrder::factory($order_row), false);
             }
-        } catch (\Exception | waException | PaynetEasyException $e) {
+        } catch (\Throwable $e) {
             $this->logger->error(sprintf(
                 __FUNCTION__ . ' > cannot mark order as paid: %s; Order id: %s;',
                 $e->getMessage(),
@@ -602,6 +603,22 @@ class payneteasyPayment extends waPayment implements waIPayment
     private function isGatewayCallback(array $request): bool
     {
         return isset($request['orderid'], $request['control']);
+    }
+
+
+    /**
+     * Removes the mark of a card sale that did not leave or was refused by the gateway.
+     */
+    private function removeMarker(int $marker_id): void
+    {
+        try {
+            (new waModel())->exec(
+                "DELETE FROM `payneteasy_payments` WHERE `id` = i:id AND `paynet_order_id` = 0",
+                ['id' => $marker_id]
+            );
+        } catch (\Throwable $e) {
+            $this->logger->error('The mark of the sale was not removed: ' . $e->getMessage());
+        }
     }
 
 
@@ -1002,6 +1019,7 @@ class payneteasyPayment extends waPayment implements waIPayment
         if ($this->sandbox)
             $action_url = $this->sandbox_url;
 
+        $marker_id = 0;
         if ($this->payment_method == 'form') {
             $response = $this->getPaynetApi()->saleForm(
                 $data,
@@ -1011,6 +1029,20 @@ class payneteasyPayment extends waPayment implements waIPayment
                 $this->endpoint_id
             );
         } elseif ($this->payment_method == 'direct') {
+            // The mark of a card sale without an answer is written BEFORE the request: if
+            // the request goes out and no answer comes back, the card may have been charged,
+            // and no new sale is sent for the order. It is removed when the request did not
+            // leave or the gateway refused it, and it takes the gateway id when the sale is created.
+            $this->ensureSchema();
+            $mark_model = new waModel();
+            $marker_id = (int)$mark_model->query(
+                "INSERT INTO `payneteasy_payments` (`paynet_order_id`, `merchant_order_id`, `created`) VALUES (0, i:merchant_order_id, i:created)",
+                ['merchant_order_id' => (int)$order->id, 'created' => time()]
+            )->lastInsertId();
+            if ($marker_id <= 0) {
+                throw new waException('The mark of the sale was not stored');
+            }
+
             try {
                 $response = $this->getPaynetApi()->saleDirect(
                     $data,
@@ -1019,15 +1051,25 @@ class payneteasyPayment extends waPayment implements waIPayment
                     $action_url,
                     $this->endpoint_id
                 );
-            } catch (\Exception $e) {
-                // No answer to the card sale: the card may have been charged. The attempt
-                // is kept without a gateway id, so no new sale is sent for the order;
-                // a signed gateway notification can still bring the id.
-                (new waModel())->exec(
-                    "INSERT INTO `payneteasy_payments` (`paynet_order_id`, `merchant_order_id`, `created`) VALUES (0, i:merchant_order_id, i:created)",
-                    ['merchant_order_id' => (int)$order->id, 'created' => time()]
-                );
+            } catch (\Throwable $e) {
+                if ($e instanceof PaynetEasyException && ($e->getContext()['request_sent'] ?? true) === false) {
+                    // The request did not reach the gateway: the order can be paid again
+                    $this->removeMarker($marker_id);
+                } else {
+                    // A signed gateway notification can still bring the id of the sale
+                    $this->logger->error('The result of the card sale is not known. Order id: ' . $order->id);
+                }
                 throw $e;
+            }
+
+            if (empty($response['paynet-order-id'])) {
+                if (in_array((string)($response['type'] ?? ''), ['validation-error', 'error'], true)) {
+                    // The gateway refused the request before creating a sale
+                    $this->removeMarker($marker_id);
+                } else {
+                    // An answer that is not a clear refusal: no new sale until it is checked
+                    $this->logger->error('The card sale of the order is blocked until it is checked by the store. Order id: ' . $order->id . '; mark id: ' . $marker_id);
+                }
             }
         }
 
@@ -1042,7 +1084,7 @@ class payneteasyPayment extends waPayment implements waIPayment
         if (isset($response['merchant-order-id']))
             $merchant_order_id = $response['merchant-order-id'];
 
-        if (isset($paynet_order_id)) {
+        if (isset($paynet_order_id) && (int)$paynet_order_id > 0) {
             $this->ensureSchema();
             $model = new waModel();
             // Every attempt is kept: the customer may pay in an older tab
@@ -1054,13 +1096,52 @@ class payneteasyPayment extends waPayment implements waIPayment
             ];
             // The amount and currency of this attempt: an approved status is accepted only for them
             if ($this->getGeneralSettings('payments_amount')) {
-                $sql = "INSERT INTO `payneteasy_payments` (`paynet_order_id`, `merchant_order_id`, `redirect_url`, `created`, `amount`, `currency`) VALUES (i:paynet_order_id, i:merchant_order_id, s:redirect_url, i:created, s:amount, s:currency)";
                 $row['amount'] = $data['amount'];
                 $row['currency'] = strtoupper(substr((string)$data['currency'], 0, 3));
-            } else {
-                $sql = "INSERT INTO `payneteasy_payments` (`paynet_order_id`, `merchant_order_id`, `redirect_url`, `created`) VALUES (i:paynet_order_id, i:merchant_order_id, s:redirect_url, i:created)";
             }
-            $model->exec($sql, $row);
+            if ($marker_id > 0) {
+                // The mark written before the request takes the id of the sale
+                $sets = [];
+                foreach (array_keys($row) as $column) {
+                    $type = in_array($column, ['redirect_url', 'amount', 'currency'], true) ? 's' : 'i';
+                    $sets[] = '`' . $column . '` = ' . $type . ':' . $column;
+                }
+                $row['marker_id'] = $marker_id;
+                $sql = 'UPDATE `payneteasy_payments` SET ' . implode(', ', $sets) . ' WHERE `id` = i:marker_id AND `paynet_order_id` IN (0, i:paynet_order_id)';
+            } else {
+                $columns = [];
+                $values = [];
+                foreach (array_keys($row) as $column) {
+                    $type = in_array($column, ['redirect_url', 'amount', 'currency'], true) ? 's' : 'i';
+                    $columns[] = '`' . $column . '`';
+                    $values[] = $type . ':' . $column;
+                }
+                $sql = 'INSERT INTO `payneteasy_payments` (' . implode(', ', $columns) . ') VALUES (' . implode(', ', $values) . ')';
+            }
+            try {
+                $model->exec($sql, $row);
+                if ($marker_id > 0 && $model->query(
+                    "SELECT `id` FROM `payneteasy_payments` WHERE `id` = i:id AND `paynet_order_id` = i:paynet_order_id",
+                    ['id' => $marker_id, 'paynet_order_id' => (int)$paynet_order_id]
+                )->fetchField('id') === false) {
+                    // The mark is gone (removed by hand): the sale is stored as a new attempt
+                    unset($row['marker_id']);
+                    $columns = [];
+                    $values = [];
+                    foreach (array_keys($row) as $column) {
+                        $type = in_array($column, ['redirect_url', 'amount', 'currency'], true) ? 's' : 'i';
+                        $columns[] = '`' . $column . '`';
+                        $values[] = $type . ':' . $column;
+                    }
+                    $model->exec('INSERT INTO `payneteasy_payments` (' . implode(', ', $columns) . ') VALUES (' . implode(', ', $values) . ')', $row);
+                }
+            } catch (\Throwable $e) {
+                if ($marker_id <= 0) {
+                    throw $e;
+                }
+                // The mark stays: a signed gateway notification brings the id of this sale
+                $this->logger->error('The id of the card sale was not stored. Order id: ' . $order->id . '; gateway id: ' . (int)$paynet_order_id);
+            }
         }
 
         return $response;
@@ -1106,7 +1187,7 @@ class payneteasyPayment extends waPayment implements waIPayment
 
                 $this->app_id = $request['app_id'] ?? '';
                 $this->merchant_id = $request['merchant_id'] ?? '';
-                $this->request_type = $request['type'] ?? '';
+                $this->request_type = isset($request['type']) && is_scalar($request['type']) ? (string)$request['type'] : '';
                 
                 $this->setOrderId($request);
             } else {
@@ -1115,7 +1196,7 @@ class payneteasyPayment extends waPayment implements waIPayment
             // calling parent's method to continue plugin initialization
             return parent::callbackInit($request);
           
-        } catch (\Exception | waException | waPaymentException | PaynetEasyException $e) {
+        } catch (\Throwable $e) {
             // Handle exception and log error
             $this->executeErrorScenario(
                 $e, 
@@ -1318,7 +1399,7 @@ class payneteasyPayment extends waPayment implements waIPayment
             return array(
                 'redirect' => wa()->getRouteUrl('shop/frontend', array(), true),
             );
-        } catch (\Exception | waException | PaynetEasyException $e) {
+        } catch (\Throwable $e) {
             // Handle exception and log error
             $this->executeErrorScenario(
                 $e, 
@@ -1811,7 +1892,7 @@ class payneteasyPayment extends waPayment implements waIPayment
     /**
      * Runs after an exception is caught 
      *
-     * @param \Exception|PaynetEasyException $e   Exception object.
+     * @param \Throwable $e   Error or exception object.
      * @param int $order_id                   Order ID.
      * @param string $caller_func             Name of the function that calls the exception handler.
      * @param bool $context                   Context data
