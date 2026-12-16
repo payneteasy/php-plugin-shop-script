@@ -132,8 +132,11 @@ class payneteasyPayment extends waPayment implements waIPayment
 
             if ($remote_status === 'approved') {
                 // The gateway callback may have been lost: mark the order paid now
-                $this->syncApprovedOrder($order->id, $status);
-                return $this->renderMessage($this->_w('The order has already been paid.'));
+                if ($this->syncApprovedOrder($order->id, $status)) {
+                    return $this->renderMessage($this->_w('The order has already been paid.'));
+                }
+                // Approved by the gateway, but not recorded by the shop (yet): no new payment
+                return $this->renderMessage($this->_w('The result of the payment is not known yet. Please do not pay for the order again: the store will check the payment and contact you.'));
             }
 
             if ($this->payment_method == 'direct') {
@@ -576,24 +579,28 @@ class payneteasyPayment extends waPayment implements waIPayment
      * @param int   $order_id
      * @param array $status_data Gateway response to the status request
      *
-     * @return void
+     * @return bool TRUE when the order is paid in the shop afterwards
      */
-    private function syncApprovedOrder($order_id, array $status_data): void
+    private function syncApprovedOrder($order_id, array $status_data): bool
     {
         // The server callback may mark the order paid at the same time: the paid state
         // is read and changed under the lock of the order
         $order_lock = $this->lockOrder((int)$order_id);
         try {
-            $order_row = (new shopOrderModel())->getById((int)$order_id);
+            $order_model = new shopOrderModel();
+            $order_row = $order_model->getById((int)$order_id);
             if ($order_row && empty($order_row['paid_date'])) {
                 $this->changeStatus($status_data, [], waOrder::factory($order_row), false);
+                $order_row = $order_model->getById((int)$order_id);
             }
+            return !empty($order_row['paid_date']);
         } catch (\Throwable $e) {
             $this->logger->error(sprintf(
                 __FUNCTION__ . ' > cannot mark order as paid: %s; Order id: %s;',
                 $e->getMessage(),
                 $order_id
             ));
+            return false;
         } finally {
             $this->unlockOrder($order_lock);
         }
@@ -681,10 +688,21 @@ class payneteasyPayment extends waPayment implements waIPayment
      */
     private function addUnknownResultNote(int $order_id): void
     {
-        $text = 'PaynetEasy: no answer to the card payment request. The payment may have been made: check it in the PaynetEasy merchant interface before any action with the order.';
+        $this->addOrderNote(
+            $order_id,
+            'PaynetEasy: no answer to the card payment request. The payment may have been made: check it in the PaynetEasy merchant interface before any action with the order.'
+        );
+    }
+
+
+    /**
+     * A note in the order history for the merchant, once per text
+     */
+    private function addOrderNote(int $order_id, string $text): void
+    {
         try {
             $log = new shopOrderLogModel();
-            // One note per order: the customer may open the payment page again
+            // One note per order and text: the customer may open the payment page again
             $exists = $log->query(
                 "SELECT id FROM `shop_order_log` WHERE order_id = i:order_id AND text = s:text LIMIT 1",
                 ['order_id' => $order_id, 'text' => $text]
@@ -1358,7 +1376,9 @@ class payneteasyPayment extends waPayment implements waIPayment
             // notification asks the gateway only within a limit per client address
             if (!$this->isSignedCallback($request, $order_id) && !$this->mayAskGateway()) {
                 $this->logger->error(__FUNCTION__ . ' > too many requests from the client address; Order id: ' . $order_id);
-                if ($this->request_type === 'webhook' || $this->isGatewayCallback($request)) {
+                // The customer return carries the gateway fields too: it gets the wait page
+                if ($this->request_type !== 'return'
+                    && ($this->request_type === 'webhook' || $this->isGatewayCallback($request))) {
                     wa()->getResponse()->setStatus(429);
                     wa()->getResponse()->sendHeaders();
                     echo 'busy';
@@ -1409,7 +1429,9 @@ class payneteasyPayment extends waPayment implements waIPayment
 
             // The payment is not final yet (or cannot be checked now): the customer gets
             // a page that checks again, not the success page of a paid order
-            $is_callback = $this->request_type === 'webhook' || $this->isGatewayCallback($request);
+            // The customer return carries the gateway fields too: it is never a callback here
+            $is_callback = $this->request_type !== 'return'
+                && ($this->request_type === 'webhook' || $this->isGatewayCallback($request));
             $mismatch = trim((string)($status_data['status'] ?? '')) === self::STATUS_AMOUNT_MISMATCH;
             // An approved refund instead of a sale is a final answer that leaves the order as it is
             $reversed = trim((string)($status_data['status'] ?? '')) === 'reversed';
@@ -1417,7 +1439,10 @@ class payneteasyPayment extends waPayment implements waIPayment
             // A payment for another amount is not a success: the merchant checks it
             $failed = $mismatch || $reversed || in_array($transaction_data['state'] ?? null, [self::STATE_DECLINED, self::STATE_CANCELED], true);
             if (!$is_callback && !$final && !$is_paid && empty($order_by_id['paid_date'])) {
-                return $this->renderWaitPage();
+                // The shop failed to record the approved payment: no automatic refresh, each
+                // new attempt may repeat side effects of the shop (e.g. affiliate bonuses);
+                // the gateway notification records it again
+                return $this->renderWaitPage(empty($transaction_data['payneteasy_not_recorded']));
             }
 
             if ($this->request_type === 'return') {
@@ -1672,17 +1697,26 @@ class payneteasyPayment extends waPayment implements waIPayment
             return $transaction_data;
         }
 
-        $current_order_status = self::getTransaction($order->__get('params')['payment_transaction_id'] ?? []);
+        // The order is built from the order row, which has no params: the transaction of the
+        // order is read from the order params
+        $current_transaction_id = (new shopOrderParamsModel())->getOne((int)$order->id, 'payment_transaction_id');
+        $current_order_status = $current_transaction_id ? self::getTransaction($current_transaction_id) : null;
         // An order without a transaction yet has no current state and type
         $current_state = is_array($current_order_status) ? ($current_order_status['state'] ?? null) : null;
         $current_type = is_array($current_order_status) ? ($current_order_status['type'] ?? null) : null;
+        $current_native_id = is_array($current_order_status) ? (string)($current_order_status['native_id'] ?? '') : '';
         $app_payment_method = $order_status['method'];
         $transaction_data['state'] = $order_status['state'];
         $transaction_data['type'] = $order_status['type'];
 
+        // The shop stores the transaction in the order together with the paid date: a failed
+        // recording leaves no captured transaction, so the next request applies it again.
+        // A refund or a deletion in the backend clears the paid date and keeps the transaction:
+        // such an order is not paid again. Another sale of the gateway is a new payment.
         if (
-            $current_state !== $transaction_data['state'] &&
-            $current_type !== $transaction_data['type']
+            ($current_state !== $transaction_data['state'] &&
+            $current_type !== $transaction_data['type'])
+            || ($current_native_id !== '' && $current_native_id !== (string)($transaction_data['native_id'] ?? ''))
         ) {
             // A repeated return or callback for the same gateway transaction reuses its record
             $known = self::getTransactionsByFields([
@@ -1706,7 +1740,46 @@ class payneteasyPayment extends waPayment implements waIPayment
 
             // The application refused the payment (e.g. the amount does not match the order):
             // the order is not paid, the customer must not see the success page.
-            if ($order_status['state'] === self::STATE_CAPTURED && is_array($result) && !empty($result['error'])) {
+            if ($order_status['state'] === self::STATE_CAPTURED && is_array($result) && array_key_exists('code', $result)) {
+                // The shop failed while recording the payment: Webasyst turns an exception of
+                // the handler into 'error' with 'code' (the message may be empty), its own
+                // refusals have no 'code'.
+                // The payment is not refused, it is not recorded yet: not a final state, so
+                // a signed notification comes again and the customer waits for the result.
+                // Known risk (accepted): the 'pay' action of Shop-Script credits the affiliate
+                // bonus before it writes the paid date, so a failure between the two credits
+                // the bonus again on every repeated notification.
+                $this->logger->error(sprintf(
+                    __FUNCTION__ . ' > the shop could not record the approved payment: %s; Order ID: %s',
+                    is_scalar($result['error']) ? $result['error'] : 'error',
+                    $order->id
+                ));
+            }
+            // A step after the paid date (e.g. a notification) may fail too: the order is paid then
+            if ($order_status['state'] === self::STATE_CAPTURED && is_array($result) && array_key_exists('code', $result)
+                && !empty(((new shopOrderModel())->getById((int)$order->id))['paid_date'])) {
+                // The link to the transaction is written after the paid date and may be missing:
+                // without it a refund in the backend could be paid again by this sale
+                try {
+                    if (!empty($transaction_data['id'])) {
+                        (new shopOrderParamsModel())->setOne((int)$order->id, 'payment_transaction_id', (int)$transaction_data['id']);
+                    }
+                } catch (\Throwable $e) {
+                    $this->logger->error(sprintf(
+                        __FUNCTION__ . ' > the transaction of the paid order is not linked: %s; Order ID: %s',
+                        $e->getMessage(),
+                        $order->id
+                    ));
+                }
+                $transaction_data['state'] = self::STATE_CAPTURED;
+            } elseif ($order_status['state'] === self::STATE_CAPTURED && is_array($result) && array_key_exists('code', $result)) {
+                $this->addOrderNote(
+                    (int)$order->id,
+                    'PaynetEasy: the payment is approved, but the shop could not record it. The module records it again on the next notification or status check; if the order stays unpaid, check the payment in the PaynetEasy merchant interface.'
+                );
+                $transaction_data['state'] = null;
+                $transaction_data['payneteasy_not_recorded'] = true;
+            } elseif ($order_status['state'] === self::STATE_CAPTURED && is_array($result) && !empty($result['error'])) {
                 $this->logger->error(sprintf(
                     __FUNCTION__ . ' > the shop did not accept the payment: %s; Order ID: %s',
                     is_scalar($result['error']) ? $result['error'] : 'error',
@@ -1942,16 +2015,23 @@ class payneteasyPayment extends waPayment implements waIPayment
 
     /**
      * Page for a payment that is not final yet: it opens the same address again later.
+     * Without the refresh it says that the result is not known and the store checks it.
+     *
+     * @param bool $refresh Open the address again later
      *
      * @return array
      */
-    private function renderWaitPage(): array
+    private function renderWaitPage(bool $refresh = true): array
     {
+        $text = $refresh
+            ? $this->_w('The payment is being processed. This page is updated automatically. Please do not pay again.')
+            : $this->_w('The result of the payment is not known yet. Please do not pay for the order again: the store will check the payment and contact you.');
         header('Content-Type: text/html; charset=utf-8');
         header('Cache-Control: no-store');
-        echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="10">'
+        echo '<!DOCTYPE html><html><head><meta charset="utf-8">'
+            . ($refresh ? '<meta http-equiv="refresh" content="10">' : '')
             . '<title>' . htmlspecialchars($this->_w('Payment is being processed'), ENT_QUOTES, 'UTF-8') . '</title></head><body>'
-            . '<p>' . htmlspecialchars($this->_w('The payment is being processed. This page is updated automatically. Please do not pay again.'), ENT_QUOTES, 'UTF-8') . '</p>'
+            . '<p>' . htmlspecialchars($text, ENT_QUOTES, 'UTF-8') . '</p>'
             . '</body></html>';
 
         return array('template' => false);
