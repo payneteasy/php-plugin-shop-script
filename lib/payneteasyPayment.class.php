@@ -130,6 +130,13 @@ class payneteasyPayment extends waPayment implements waIPayment
                 return $this->renderMessage($this->_w('The result of the payment is not known yet. Please do not pay for the order again: the store will check the payment and contact you.'));
             }
 
+            if ($remote_status === 'reversed') {
+                // The last operation of a payment is a refund or a chargeback (the money may have been
+                // returned in full or in part): no new sale, the store checks the order
+                $this->addOrderNote((int)$order->id, 'PaynetEasy: the last operation of the payment of the order is a refund or a chargeback. No new payment is offered to the customer: check the payment in the PaynetEasy merchant interface.');
+                return $this->renderMessage($this->_w('The payment is being checked. Please contact the store.'));
+            }
+
             if ($remote_status === 'approved') {
                 // The gateway callback may have been lost: mark the order paid now
                 if ($this->syncApprovedOrder($order->id, $status)) {
@@ -168,8 +175,12 @@ class payneteasyPayment extends waPayment implements waIPayment
                         unset($card);
                         $this->unlockOrder($order_lock);
                     }
-                } elseif ($remote_status !== 'processing') {
+                } elseif (in_array($remote_status, ['declined', 'filtered', 'error'], true)) {
                     return $this->renderMessage($this->_w('The payment was declined. Please contact the store to pay for the order.'));
+                } elseif ($remote_status !== 'processing') {
+                    // Not a refusal of the sale: the payment may exist
+                    $this->addOrderNote((int)$order->id, 'PaynetEasy: the answer of the gateway about the payment of the order is not clear. No new payment is offered to the customer: check the payment in the PaynetEasy merchant interface.');
+                    return $this->renderMessage($this->_w('The payment is being checked. Please contact the store.'));
                 }
 
                 $pay_url = $this->getRelayUrl().'?transaction_result=result&app_id='.$this->app_id.'&merchant_id='.$this->merchant_id.'&order_id='.$order->id;
@@ -187,6 +198,11 @@ class payneteasyPayment extends waPayment implements waIPayment
                     : '';
                 if ($pay_url === '' && $has_payment && $remote_status === 'processing') {
                     return $this->renderMessage($this->_w('The previous payment is still being processed. Please try again in a few minutes.'));
+                }
+                // A new sale only when the order has no attempt or its attempt was refused
+                if ($pay_url === '' && $has_payment && !in_array($remote_status, ['declined', 'filtered', 'error'], true)) {
+                    $this->addOrderNote((int)$order->id, 'PaynetEasy: the answer of the gateway about the payment of the order is not clear. No new payment is offered to the customer: check the payment in the PaynetEasy merchant interface.');
+                    return $this->renderMessage($this->_w('The payment is being checked. Please contact the store.'));
                 }
                 if ($pay_url === '') {
                     $response = $this->getPayUrl($order);
@@ -1843,6 +1859,7 @@ class payneteasyPayment extends waPayment implements waIPayment
 
         $latest = null;
         $processing = null;
+        $reversed = null;
         $unusable = false;
 
         foreach ($attempts as $row) {
@@ -1885,9 +1902,10 @@ class payneteasyPayment extends waPayment implements waIPayment
 
             $status = trim((string)($response['status'] ?? ''));
             // Without a request serial number the gateway answers with the last operation of the
-            // payment: an approved refund or chargeback is not an approved sale
+            // payment: a refund or chargeback is not the sale, whatever its own status (an approved
+            // one is not a paid sale, a declined one is not a declined sale)
             $type = strtolower(trim((string)($response['transaction-type'] ?? '')));
-            if ($status === 'approved' && $type !== '' && $type !== 'sale') {
+            if ($type !== '' && $type !== 'sale') {
                 $status = 'reversed';
                 $response['status'] = 'reversed';
             }
@@ -1904,6 +1922,9 @@ class payneteasyPayment extends waPayment implements waIPayment
                 }
                 return $response;
             }
+            if ($status === 'reversed' && $reversed === null) {
+                $reversed = $response;
+            }
             if ($status === 'processing' && $processing === null) {
                 $processing = $response;
             }
@@ -1912,8 +1933,13 @@ class payneteasyPayment extends waPayment implements waIPayment
             }
         }
 
+        // A sale still in progress decides (its notification must be repeated until it is final);
+        // otherwise the money returned for an attempt is not hidden by a newer refused attempt
         if ($processing !== null) {
             return $processing;
+        }
+        if ($reversed !== null) {
+            return $reversed;
         }
         if ($unusable || $latest === null) {
             return ['status' => self::STATUS_UNKNOWN];
