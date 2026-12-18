@@ -112,6 +112,11 @@ class payneteasyPayment extends waPayment implements waIPayment
             // if (!in_array($order->currency_id, $this->allowedCurrency())) {
             //     throw new waException($this->_w('Currency not supported.'));
             // }
+            // A card sale without an answer: the gateway is asked for it by the order number first
+            if ($this->hasUnknownMark((int)$order->id)) {
+                $this->resolveLostSale((int)$order->id);
+            }
+
             // The payment page can be shown many times (page reload, reopening the order).
             // A new sale must not be sent while a previous one exists and is approved or still processing.
             $has_payment = $this->getStoredPaynetOrderId($order->id) !== null;
@@ -1403,8 +1408,21 @@ class payneteasyPayment extends waPayment implements waIPayment
                 return $this->renderWaitPage();
             }
 
-            // A signed notification may bring the gateway id of a card sale whose answer was lost
-            $this->adoptCallbackAttempt($order_id, $request);
+            // A signed notification may bring the gateway id of a card sale whose answer was lost;
+            // for the customer the gateway is asked for such a sale by the order number
+            if ($this->isSignedCallback($request, $order_id)) {
+                $this->adoptCallbackAttempt($order_id, $request);
+            } elseif ($this->hasUnknownMark($order_id)) {
+                $this->resolveLostSale($order_id);
+
+                // The gateway has no sale of the only attempt of the order: the payment did not happen
+                if ($this->getStoredPaynetOrderId($order_id) === null) {
+                    return array(
+                        'redirect' => $this->getAdapter()->getBackUrl(waAppPayment::URL_FAIL, ['order_id' => $order_id]),
+                        'message' => 'return'
+                    );
+                }
+            }
 
             $status_data = $this->getPaymentStatusData($order_id);
 
@@ -1961,6 +1979,114 @@ class payneteasyPayment extends waPayment implements waIPayment
         return $key !== '' && $field('status') !== '' && $field('orderid') !== ''
             && $field('client_orderid') === (string)$order_id
             && hash_equals(sha1($field('status') . $field('orderid') . $field('client_orderid') . $key), strtolower($field('control')));
+    }
+
+    /**
+     * A card sale of the order without an answer (a mark without a gateway id): the gateway is
+     * asked for the sale by the order number (a status request without the gateway id).
+     * - A sale of this order that the order does not know yet, of the order amount and currency,
+     *   created around the time of the mark, gets the mark; its result is applied as usual.
+     * - When the gateway has no other sale of the order and the mark is at least 30 minutes old,
+     *   the marks are removed: the order may be paid again.
+     * - Any other answer (several sales with this number, no answer) leaves the mark.
+     * The merchant gets a note in the order history.
+     */
+    private function resolveLostSale(int $order_id): void
+    {
+        $lock = $this->lockOrder($order_id);
+        try {
+            $model = new waModel();
+            $mark = $model->query(
+                "SELECT id, created FROM `payneteasy_payments` WHERE merchant_order_id = i:order_id AND paynet_order_id = 0 ORDER BY id DESC LIMIT 1",
+                ['order_id' => $order_id]
+            )->fetchAssoc();
+            if (!$mark) {
+                return;
+            }
+
+            // A mark of an earlier version has no time (0). At its first lookup it gets the time of that
+            // lookup, stored minus 10^9 seconds so that it stays known as an old mark: the time of its
+            // lost request is not known, so no sale is attached to it, and the 30 minutes run from the
+            // first lookup. A real time is always above 10^9 (2001).
+            $since = (int)$mark['created'];
+            $legacy = $since < 1000000000;
+            if ($since <= 0) {
+                $since = time();
+                $model->exec("UPDATE `payneteasy_payments` SET `created` = i:created WHERE id = i:id", ['created' => $since - 1000000000, 'id' => (int)$mark['id']]);
+            } elseif ($legacy) {
+                $since += 1000000000;
+            }
+
+            $data = ['login' => $this->login, 'client_orderid' => (string)$order_id];
+            $data['control'] = sha1($this->login . $order_id . $this->control_key);
+            try {
+                $response = $this->getPaynetApi()->status(
+                    $data,
+                    $this->payment_method,
+                    $this->sandbox,
+                    $this->sandbox ? $this->sandbox_url : $this->live_url,
+                    $this->endpoint_id
+                );
+            } catch (\Throwable $e) {
+                $this->logger->error(__FUNCTION__ . ' > the sale was not looked up (' . get_class($e) . '); Order id: ' . $order_id);
+                return;
+            }
+
+            $field = function (string $name) use ($response): string {
+                return isset($response[$name]) && is_scalar($response[$name]) ? trim((string)$response[$name]) : '';
+            };
+            if ($field('merchant-order-id') !== (string)$order_id) {
+                return;
+            }
+
+            $paynet_order_id = $field('paynet-order-id');
+            $known = preg_match('/^[1-9][0-9]{0,18}$/', $paynet_order_id) && (bool)$model->query(
+                "SELECT id FROM `payneteasy_payments` WHERE merchant_order_id = i:order_id AND paynet_order_id = s:paynet_order_id LIMIT 1",
+                ['order_id' => $order_id, 'paynet_order_id' => $paynet_order_id]
+            )->fetchField('id');
+
+            if (preg_match('/^[1-9][0-9]{0,18}$/', $paynet_order_id) && !$known) {
+                // The same order number may belong to another shop on the endpoint or to an old
+                // database: only the sale of the amount and currency of this order, created around
+                // the time of its mark, is taken (the gateway gives the time with its zone)
+                $created = strtotime($field('transaction-date'));
+                if ($legacy || strtolower($field('transaction-type')) !== 'sale' || !$this->isOrderAmount($order_id, $response)
+                    || !$created || $created < $since - 600 || $created > $since + 3600) {
+                    $this->addOrderNote($order_id, 'PaynetEasy: the payment ' . $paynet_order_id . ' with the number of this order was found in the gateway, but it is not the sale of the request of this order (operation, amount, currency or time). It was not attached: check the payments in the PaynetEasy merchant interface.');
+                    return;
+                }
+
+                $model->exec(
+                    "UPDATE `payneteasy_payments` SET `paynet_order_id` = s:paynet_order_id WHERE id = i:id AND paynet_order_id = 0",
+                    ['paynet_order_id' => $paynet_order_id, 'id' => (int)$mark['id']]
+                );
+                $this->addOrderNote($order_id, 'PaynetEasy: the card payment ' . $paynet_order_id . ' of this order, whose request got no answer, was found in the gateway and attached to the order.');
+                return;
+            }
+
+            // The only sale of this number is an attempt the order knows (several sales are
+            // answered without an id), or the gateway has no sale of the order
+            $none = $known || ($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND');
+            if (!$none) {
+                $this->logger->error(__FUNCTION__ . ' > the sale was not found by the order number: '
+                    . preg_replace('/[^A-Za-z0-9_ .:-]/', '', substr($field('status') . ' ' . $field('error-message'), 0, 120)) . '; Order id: ' . $order_id);
+                return;
+            }
+            if (time() - $since < 1800) {
+                return;
+            }
+
+            // The checked mark and older ones: a mark written meanwhile stays
+            $model->exec(
+                "DELETE FROM `payneteasy_payments` WHERE merchant_order_id = i:order_id AND paynet_order_id = 0 AND id <= i:id",
+                ['order_id' => $order_id, 'id' => (int)$mark['id']]
+            );
+            $this->addOrderNote($order_id, 'PaynetEasy: the card payment request of this order got no answer, and the gateway has no payment of it. The order can be paid again.');
+        } catch (\Throwable $e) {
+            $this->logger->error(__FUNCTION__ . ' > ' . get_class($e) . '; Order id: ' . $order_id);
+        } finally {
+            $this->unlockOrder($lock);
+        }
     }
 
     /**
