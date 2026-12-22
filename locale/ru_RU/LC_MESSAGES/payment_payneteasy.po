@@ -78,3 +78,51 @@ msgstr "Gateway url (SANDBOX)"
 
 msgid "Payment method"
 msgstr ""
+
+msgid "Card number"
+msgstr "Номер карты"
+
+msgid "Name on the card"
+msgstr "Имя на карте"
+
+msgid "Expiry month"
+msgstr "Месяц окончания срока действия"
+
+msgid "Expiry year"
+msgstr "Год окончания срока действия"
+
+msgid "Pay"
+msgstr "Оплатить"
+
+msgid "Card payment needs a secure (https) connection."
+msgstr "Для оплаты картой нужно защищённое соединение (https)."
+
+msgid "Check the card details and try again."
+msgstr "Проверьте данные карты и попробуйте ещё раз."
+
+msgid "Payment is being processed"
+msgstr "Платёж обрабатывается"
+
+msgid "The order has already been paid."
+msgstr "Заказ уже оплачен."
+
+msgid "The payment could not be processed. Please try again later or contact the store."
+msgstr "Не удалось обработать платёж. Попробуйте позже или свяжитесь с магазином."
+
+msgid "The payment could not be started. Please try again later or contact the store."
+msgstr "Не удалось начать оплату. Попробуйте позже или свяжитесь с магазином."
+
+msgid "The payment is being checked. Please contact the store."
+msgstr "Платёж проверяется. Пожалуйста, свяжитесь с магазином."
+
+msgid "The payment is being processed. This page is updated automatically. Please do not pay again."
+msgstr "Платёж обрабатывается. Страница обновляется автоматически. Пожалуйста, не оплачивайте заказ повторно."
+
+msgid "The payment was declined. Please contact the store to pay for the order."
+msgstr "Платёж отклонён. Чтобы оплатить заказ, свяжитесь с магазином."
+
+msgid "The previous payment is still being processed. Please try again in a few minutes."
+msgstr "Предыдущий платёж ещё обрабатывается. Попробуйте снова через несколько минут."
+
+msgid "The result of the payment is not known yet. Please do not pay for the order again: the store will check the payment and contact you."
+msgstr "Результат оплаты пока неизвестен. Пожалуйста, не оплачивайте заказ повторно: магазин проверит платёж и свяжется с вами."

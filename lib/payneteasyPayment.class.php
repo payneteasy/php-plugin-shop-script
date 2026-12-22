@@ -55,6 +55,12 @@ class payneteasyPayment extends waPayment implements waIPayment
     private const CLIENT_PERIOD = 600;
 
     private ?string $order_id = null;
+
+    /**
+     * Own gateway status of each attempt read by the last getPaymentStatusData() call:
+     * gateway id => status ('reversed' for a refund or chargeback), NULL when it could not be read.
+     */
+    private array $attempt_statuses = [];
     private string $request_type;
     private PaynetEasyLogger $logger;
     
@@ -119,10 +125,15 @@ class payneteasyPayment extends waPayment implements waIPayment
 
             // The payment page can be shown many times (page reload, reopening the order).
             // A new sale must not be sent while a previous one exists and is approved or still processing.
-            $has_payment = $this->getStoredPaynetOrderId($order->id) !== null;
+            $stored_id = $this->getStoredPaynetOrderId($order->id);
+            $has_payment = $stored_id !== null;
             $remote_status = '';
             if ($has_payment) {
-                $status = $this->getPaymentStatusData($order->id);
+                $status = $this->getPageStatus((int)$order->id);
+                if ($status === null) {
+                    // The attempt may be paid: no new sale while its status is not known
+                    return $this->renderMessage($this->_w('The result of the payment is not known yet. Please do not pay for the order again: the store will check the payment and contact you.'));
+                }
                 $remote_status = trim((string)($status['status'] ?? ''));
             }
 
@@ -190,7 +201,10 @@ class payneteasyPayment extends waPayment implements waIPayment
 
                 $pay_url = $this->getRelayUrl().'?transaction_result=result&app_id='.$this->app_id.'&merchant_id='.$this->merchant_id.'&order_id='.$order->id;
                 if ($this->three_d_secure) {
-                    $status = $this->getPaymentStatusData($order->id);
+                    $status = $this->getPageStatus((int)$order->id);
+                    if ($status === null || trim((string)($status['status'] ?? '')) === self::STATUS_UNKNOWN) {
+                        return $this->renderMessage($this->_w('The result of the payment is not known yet. Please do not pay for the order again: the store will check the payment and contact you.'));
+                    }
                     $view = wa()->getView();
                     $view->assign('html', $status['html'] ?? '');
                 }
@@ -210,9 +224,34 @@ class payneteasyPayment extends waPayment implements waIPayment
                     return $this->renderMessage($this->_w('The payment is being checked. Please contact the store.'));
                 }
                 if ($pay_url === '') {
-                    $response = $this->getPayUrl($order);
-                    // A form without a gateway id could not be tracked: it is not shown
-                    $pay_url = ((int)($response['paynet-order-id'] ?? 0) > 0) ? (string)($response['redirect-url'] ?? '') : '';
+                    // Two payment pages of the order opened together must not start two sales:
+                    // the sale is sent under the lock of the order after its attempts are read again
+                    $order_lock = $this->lockOrder((int)$order->id);
+                    if ($order_lock === null && $stored_id !== null) {
+                        // Without the lock another page could start a sale next to the existing
+                        // attempt at the same time; the first sale of the order starts as before
+                        $this->logger->error('payment > the order lock was not taken, no sale is started; Order id: ' . $order->id);
+                        return $this->renderMessage($this->_w('The result of the payment is not known yet. Please do not pay for the order again: the store will check the payment and contact you.'));
+                    }
+                    try {
+                        if ($this->getStoredPaynetOrderId($order->id) === $stored_id) {
+                            $response = $this->getPayUrl($order);
+                            // A form without a gateway id could not be tracked: it is not shown
+                            $pay_url = ((int)($response['paynet-order-id'] ?? 0) > 0) ? (string)($response['redirect-url'] ?? '') : '';
+                        } else {
+                            // Another page of the order has just started a sale: its form is shown
+                            $parallel = $this->getPageStatus((int)$order->id);
+                            if ($parallel === null || trim((string)($parallel['status'] ?? '')) !== 'processing') {
+                                return $this->renderMessage($this->_w('The result of the payment is not known yet. Please do not pay for the order again: the store will check the payment and contact you.'));
+                            }
+                            $pay_url = $this->getOpenFormUrl($order->id, $parallel);
+                            if ($pay_url === '') {
+                                return $this->renderMessage($this->_w('The previous payment is still being processed. Please try again in a few minutes.'));
+                            }
+                        }
+                    } finally {
+                        $this->unlockOrder($order_lock);
+                    }
                 }
                 if ($pay_url === '') {
                     // Without a form URL the page would reload itself forever and resend the request
@@ -558,6 +597,27 @@ class payneteasyPayment extends waPayment implements waIPayment
 
         // 0 is a card sale without an answer: it is an attempt too
         return ($paynet_order_id !== false && $paynet_order_id !== null) ? (int)$paynet_order_id : null;
+    }
+
+
+    /**
+     * The gateway status of the attempts of the order for the payment page.
+     * NULL when it cannot be read: the attempt may be paid, so no new sale is started and
+     * the merchant gets a note in the order history (once).
+     *
+     * @param int $order_id
+     *
+     * @return array|null
+     */
+    private function getPageStatus(int $order_id): ?array
+    {
+        try {
+            return $this->getPaymentStatusData($order_id);
+        } catch (\Throwable $e) {
+            $this->logger->error(__FUNCTION__ . ' > the payment status was not read (' . get_class($e) . ', code ' . $e->getCode() . '); Order id: ' . $order_id);
+            $this->addOrderNote($order_id, 'PaynetEasy: the payment page could not check the status of the payment of the order. No new payment was offered to the customer: check the payment in the PaynetEasy merchant interface.');
+            return null;
+        }
     }
 
 
@@ -1412,6 +1472,23 @@ class payneteasyPayment extends waPayment implements waIPayment
             // for the customer the gateway is asked for such a sale by the order number
             if ($this->isSignedCallback($request, $order_id)) {
                 $this->adoptCallbackAttempt($order_id, $request);
+                // A gateway payment that is not an attempt of the order (e.g. the mark of its
+                // lost answer was removed meanwhile) is checked with the gateway first
+                $late = $this->adoptLateAttempt($order_id, $request);
+                if ($late !== null && $this->request_type !== 'return') {
+                    if ($late === 'retry') {
+                        return $this->answerRetry();
+                    }
+                    if ($late === 'bad') {
+                        return $this->answerBadRequest();
+                    }
+                    echo 'OK';
+                    return array('template' => false);
+                }
+                if ($late === 'retry') {
+                    // The customer waits on a page that asks again
+                    return $this->renderWaitPage();
+                }
             } elseif ($this->hasUnknownMark($order_id)) {
                 $this->resolveLostSale($order_id);
 
@@ -1495,8 +1572,18 @@ class payneteasyPayment extends waPayment implements waIPayment
                 // The gateway stops sending it only after HTTP 200: a payment without a final
                 // status here yet is answered so that the notification comes again.
                 // An empty 'template' makes the payments relay exit after the output.
-                if (!$final && !$is_paid && empty($order_by_id['paid_date']) && $this->isSignedCallback($request, $order_id)) {
-                    return $this->answerRetry();
+                // The answer depends on the own status of the notified attempt only: other
+                // attempts that cannot be checked are left to the merchant with a note
+                if ($this->isSignedCallback($request, $order_id)) {
+                    // Recording the approval failed, or the notified attempt of a paid order
+                    // could not be checked as an extra payment
+                    if (!empty($transaction_data['payneteasy_not_recorded']) || !empty($transaction_data['payneteasy_unchecked'])) {
+                        return $this->answerRetry();
+                    }
+                    $paid_now = $is_paid || ($transaction_data['state'] ?? null) === self::STATE_CAPTURED;
+                    if (!$paid_now && !in_array($this->getNotifiedStatus($order_id, $request), ['approved', 'declined', 'filtered', 'error', 'reversed'], true)) {
+                        return $this->answerRetry();
+                    }
                 }
                 echo 'OK';
                 return array('template' => false);
@@ -1518,7 +1605,9 @@ class payneteasyPayment extends waPayment implements waIPayment
                 $e->getMessage(),
                 is_scalar($this->order_id ?? null) ? $this->order_id : ''
             ));
-            if ($this->request_type === 'webhook' || $this->isGatewayCallback((array)$request)) {
+            // The customer return carries the gateway fields too: the customer goes to the shop
+            if ($this->request_type !== 'return'
+                && ($this->request_type === 'webhook' || $this->isGatewayCallback((array)$request))) {
                 wa()->getResponse()->setStatus(404);
                 wa()->getResponse()->sendHeaders();
                 echo 'Order not found';
@@ -1576,6 +1665,20 @@ class payneteasyPayment extends waPayment implements waIPayment
         wa()->getResponse()->addHeader('Retry-After', '60');
         wa()->getResponse()->sendHeaders();
         echo 'retry';
+        return array('template' => false);
+    }
+
+
+    /**
+     * Answer to a gateway notification about a payment that is not an attempt of the order (HTTP 400)
+     *
+     * @return array
+     */
+    private function answerBadRequest(): array
+    {
+        wa()->getResponse()->setStatus(400);
+        wa()->getResponse()->sendHeaders();
+        echo 'Bad request';
         return array('template' => false);
     }
     
@@ -1712,6 +1815,11 @@ class payneteasyPayment extends waPayment implements waIPayment
         $payment_status = trim((string)($status_data['status'] ?? ''));
         $order_status = $available_statuses[$payment_status] ?? [];
 
+        // A paid order is never paid again: another approved payment of it gets a merchant note
+        if ($is_paid && !$this->noteExtraApproval((int)$order->id, $status_data, $request)) {
+            $transaction_data['payneteasy_unchecked'] = true;
+        }
+
         if (empty($order_status)) {
             $this->logger->debug(sprintf(
                 __FUNCTION__ . ' > getOrderInfo. Payment not final, order unchanged. Status: %s; Order ID: %s', 
@@ -1822,6 +1930,14 @@ class payneteasyPayment extends waPayment implements waIPayment
                 $transaction_data['state'] = self::STATE_DECLINED;
             }
         }
+
+        // The order has just been paid by this request (possibly with another attempt than the
+        // notified one): an approval of the notified attempt is an extra payment
+        if (!$is_paid && $order_status['state'] === self::STATE_CAPTURED
+            && !empty(((new shopOrderModel())->getById((int)$order->id))['paid_date'])
+            && !$this->noteExtraApproval((int)$order->id, $status_data, $request)) {
+            $transaction_data['payneteasy_unchecked'] = true;
+        }
         
         return $transaction_data;
     }
@@ -1871,14 +1987,11 @@ class payneteasyPayment extends waPayment implements waIPayment
             throw new waPaymentException('PaynetEasy payment not found for order.');
         }
 
-        $action_url = $this->live_url;
-        if ($this->sandbox)
-            $action_url = $this->sandbox_url;
-
         $latest = null;
         $processing = null;
         $reversed = null;
         $unusable = false;
+        $this->attempt_statuses = [];
 
         foreach ($attempts as $row) {
             // A card sale without an answer: there is no gateway id to ask about
@@ -1887,46 +2000,20 @@ class payneteasyPayment extends waPayment implements waIPayment
                 continue;
             }
 
-            $data = [
-                'login' => $this->login,
-                'client_orderid' => (string)$order_id,
-                'orderid' => (string)$row['paynet_order_id'],
-            ];
-            $data['control'] = $this->signStatusRequest($data, $this->login, $this->control_key);
-
-            $response = $this->getPaynetApi()->status(
-                $data,
-                $this->payment_method,
-                $this->sandbox,
-                $action_url,
-                $this->endpoint_id
-            );
-
-            // Logging output
-            $this->logger->debug(
-                __FUNCTION__ . ' > status - OUTPUT: ', [
-                'paynet_order_id' => $row['paynet_order_id'],
-                'response' => $response
-            ]);
-
-            // The gateway answers for any transaction id: use only answers that name this
-            // order and this attempt (an answer without them is not used)
-            if (trim((string)($response['merchant-order-id'] ?? '')) !== (string)$order_id
-                || trim((string)($response['paynet-order-id'] ?? '')) !== (string)$row['paynet_order_id']) {
-                // This attempt cannot be judged now: an older declined attempt must not decide
+            $response = $this->readAttempt($order_id, (string)$row['paynet_order_id']);
+            $this->attempt_statuses[(string)$row['paynet_order_id']] = $response === null ? null : (string)$response['status'];
+            if ($response === null) {
+                // This attempt cannot be judged now: the order is left as it is (an older
+                // declined attempt must not decide). With several attempts the merchant gets a
+                // note; a single attempt is handled as before (no note)
                 $unusable = true;
+                if (count($attempts) > 1) {
+                    $this->addOrderNote($order_id, 'PaynetEasy: the status of the payment ' . (string)$row['paynet_order_id'] . ' of the order could not be checked. The order was not changed by it: check the payment in the PaynetEasy merchant interface.');
+                }
                 continue;
             }
 
-            $status = trim((string)($response['status'] ?? ''));
-            // Without a request serial number the gateway answers with the last operation of the
-            // payment: a refund or chargeback is not the sale, whatever its own status (an approved
-            // one is not a paid sale, a declined one is not a declined sale)
-            $type = strtolower(trim((string)($response['transaction-type'] ?? '')));
-            if ($type !== '' && $type !== 'sale') {
-                $status = 'reversed';
-                $response['status'] = 'reversed';
-            }
+            $status = (string)$response['status'];
             if ($status === 'approved') {
                 if (!$this->isAttemptAmount($row, $response) || !$this->isOrderAmount($order_id, $response)) {
                     // Approved for another amount or currency: the money is taken, so the order
@@ -1951,7 +2038,7 @@ class payneteasyPayment extends waPayment implements waIPayment
             }
         }
 
-        // A sale still in progress decides (its notification must be repeated until it is final);
+        // A sale still in progress decides (the order waits for it, no new sale starts);
         // otherwise the money returned for an attempt is not hidden by a newer refused attempt
         if ($processing !== null) {
             return $processing;
@@ -1963,6 +2050,86 @@ class payneteasyPayment extends waPayment implements waIPayment
             return ['status' => self::STATUS_UNKNOWN];
         }
         return $latest;
+    }
+
+    /**
+     * The gateway status of one attempt of the order, asked by its gateway id.
+     * A refund or chargeback as the last operation of the payment is reported as 'reversed'.
+     *
+     * @param int    $order_id
+     * @param string $paynet_order_id
+     *
+     * @return array|null The status answer, NULL when it could not be read or does not name
+     *                    this order and this attempt
+     */
+    private function readAttempt(int $order_id, string $paynet_order_id): ?array
+    {
+        $data = [
+            'login' => $this->login,
+            'client_orderid' => (string)$order_id,
+            'orderid' => $paynet_order_id,
+        ];
+        $data['control'] = $this->signStatusRequest($data, $this->login, $this->control_key);
+
+        try {
+            $response = $this->getPaynetApi()->status(
+                $data,
+                $this->payment_method,
+                $this->sandbox,
+                $this->sandbox ? $this->sandbox_url : $this->live_url,
+                $this->endpoint_id
+            );
+        } catch (\Throwable $e) {
+            $this->logger->error(__FUNCTION__ . ' > the status was not read (' . get_class($e) . ', code ' . $e->getCode() . '); Order id: ' . $order_id . '; gateway id: ' . $paynet_order_id);
+            return null;
+        }
+
+        // Logging output
+        $this->logger->debug(
+            __FUNCTION__ . ' > status - OUTPUT: ', [
+            'paynet_order_id' => $paynet_order_id,
+            'response' => $response
+        ]);
+
+        // The gateway answers for any transaction id: use only answers that name this
+        // order and this attempt (an answer without them is not used)
+        if (!is_array($response)
+            || trim((string)($response['merchant-order-id'] ?? '')) !== (string)$order_id
+            || trim((string)($response['paynet-order-id'] ?? '')) !== $paynet_order_id) {
+            return null;
+        }
+
+        $response['status'] = trim((string)($response['status'] ?? ''));
+        // Without a request serial number the gateway answers with the last operation of the
+        // payment: a refund or chargeback is not the sale, whatever its own status (an approved
+        // one is not a paid sale, a declined one is not a declined sale)
+        $type = strtolower(trim((string)($response['transaction-type'] ?? '')));
+        if ($type !== '' && $type !== 'sale') {
+            $response['status'] = 'reversed';
+        }
+        return $response;
+    }
+
+    /**
+     * The own status of the attempt named by a signed notification: the one read by the last
+     * getPaymentStatusData() call, otherwise read now. NULL when it cannot be read.
+     *
+     * @param int   $order_id
+     * @param array $request
+     *
+     * @return string|null
+     */
+    private function getNotifiedStatus(int $order_id, array $request): ?string
+    {
+        $paynet_order_id = isset($request['orderid']) && is_scalar($request['orderid']) ? trim((string)$request['orderid']) : '';
+        if ($paynet_order_id === '') {
+            return null;
+        }
+        if (array_key_exists($paynet_order_id, $this->attempt_statuses)) {
+            return $this->attempt_statuses[$paynet_order_id];
+        }
+        $response = $this->readAttempt($order_id, $paynet_order_id);
+        return $response === null ? null : (string)$response['status'];
     }
 
     /**
@@ -2117,6 +2284,189 @@ class payneteasyPayment extends waPayment implements waIPayment
                 ['paynet_order_id' => $paynet_order_id, 'merchant_order_id' => $order_id]
             );
         }
+    }
+
+    /**
+     * A signed gateway notification about a payment that is not an attempt of the order (for
+     * example a card sale whose mark was removed before its notification came). The gateway is
+     * asked for that payment by its id:
+     * - a sale of this order that is approved or in progress becomes an attempt of the order and
+     *   is handled as usual (an approval for the order amount pays an unpaid order, another
+     *   approval of a paid order gets a note);
+     * - a refused sale changes nothing;
+     * - a refund or chargeback of it is left to the merchant with a note;
+     * - a payment of another order is not an attempt of this one.
+     * A failed status request is thrown: the notification is answered so that it comes again.
+     *
+     * @param int   $order_id
+     * @param array $request
+     *
+     * @return string|null NULL to go on with the usual handling, otherwise the answer:
+     *                     'ok' (processed), 'bad' (not an attempt of the order), 'retry' (comes again)
+     */
+    private function adoptLateAttempt(int $order_id, array $request): ?string
+    {
+        $paynet_order_id = isset($request['orderid']) && is_scalar($request['orderid']) ? trim((string)$request['orderid']) : '';
+        if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynet_order_id)) {
+            return 'bad';
+        }
+        if ($this->isOrderAttempt($order_id, $paynet_order_id)) {
+            return null;
+        }
+
+        $data = ['login' => $this->login, 'client_orderid' => (string)$order_id, 'orderid' => $paynet_order_id];
+        $data['control'] = $this->signStatusRequest($data, $this->login, $this->control_key);
+        $response = $this->getPaynetApi()->status(
+            $data,
+            $this->payment_method,
+            $this->sandbox,
+            $this->sandbox ? $this->sandbox_url : $this->live_url,
+            $this->endpoint_id
+        );
+        $field = function (string $name) use ($response): string {
+            return is_array($response) && isset($response[$name]) && is_scalar($response[$name]) ? trim((string)$response[$name]) : '';
+        };
+
+        $answer_order = $field('merchant-order-id');
+        $answer_id = $field('paynet-order-id');
+        if (($answer_order !== '' && $answer_order !== (string)$order_id)
+            || ($answer_id !== '' && $answer_id !== $paynet_order_id)
+            || ($answer_order === '' && $field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND')) {
+            $this->logger->error(__FUNCTION__ . ' > the notified payment is not a payment of the order; Order id: ' . $order_id . '; gateway id: ' . $paynet_order_id);
+            return 'bad';
+        }
+        if ($answer_order === '' || $answer_id === '') {
+            // An answer without the ids: the payment could not be checked now
+            $this->logger->error(__FUNCTION__ . ' > the notified payment could not be checked; Order id: ' . $order_id . '; gateway id: ' . $paynet_order_id);
+            return 'retry';
+        }
+
+        $status = $field('status');
+        $type = strtolower($field('transaction-type'));
+
+        // The notified payment may have become an attempt meanwhile (its sale request was still
+        // being stored): the check and the new attempt are made under the lock of the order
+        $lock = $this->lockOrder($order_id);
+        if ($lock === null) {
+            $this->logger->error(__FUNCTION__ . ' > the order lock was not taken; Order id: ' . $order_id);
+            return 'retry';
+        }
+        try {
+            if ($this->isOrderAttempt($order_id, $paynet_order_id)) {
+                return null;
+            }
+            if ($type !== '' && $type !== 'sale') {
+                $this->addOrderNote($order_id, 'PaynetEasy: the gateway reported the payment ' . $paynet_order_id . ' of this order, which the order does not know; its last operation is a refund or a chargeback (status: ' . preg_replace('/[^a-z_]/', '', strtolower($status)) . '). The order was not changed: check the payment in the PaynetEasy merchant interface.');
+                return 'ok';
+            }
+            if (in_array($status, ['declined', 'filtered', 'error'], true)) {
+                // A refused sale the order does not know: nothing to change
+                return 'ok';
+            }
+            if ($status !== 'approved' && $status !== 'processing') {
+                return 'retry';
+            }
+
+            $this->ensureSchema();
+            (new waModel())->exec(
+                "INSERT INTO `payneteasy_payments` (`paynet_order_id`, `merchant_order_id`, `created`) VALUES (s:paynet_order_id, i:merchant_order_id, i:created)",
+                ['paynet_order_id' => $paynet_order_id, 'merchant_order_id' => $order_id, 'created' => time()]
+            );
+            $this->addOrderNote($order_id, 'PaynetEasy: the gateway reported the payment ' . $paynet_order_id . ' of this order, which was not among the payment attempts of the order (its request may have got no answer). It was added to the order and is handled as usual.');
+            return null;
+        } finally {
+            $this->unlockOrder($lock);
+        }
+    }
+
+    /**
+     * TRUE if the gateway payment is a stored attempt of the order.
+     */
+    private function isOrderAttempt(int $order_id, string $paynet_order_id): bool
+    {
+        $this->ensureSchema();
+        return (bool)(new waModel())->query(
+            "SELECT id FROM `payneteasy_payments` WHERE merchant_order_id = i:order_id AND paynet_order_id = s:paynet_order_id LIMIT 1",
+            ['order_id' => $order_id, 'paynet_order_id' => $paynet_order_id]
+        )->fetchField('id');
+    }
+
+    /**
+     * A paid order and an approved payment of the gateway that did not pay it: the money of
+     * that payment is extra. The order is not changed; the merchant gets one note per payment id.
+     * The approval comes from the status of the attempts of the order or, for a signed
+     * notification about another attempt that reports an approval, from a status request
+     * for that attempt.
+     * Orders of old versions kept the shop order number instead of the gateway id in the
+     * transaction: when a payment of the order is not a known attempt, the paying payment is
+     * not known and no note is written.
+     *
+     * @param int   $order_id
+     * @param array $status_data Status of the attempts of the order (getPaymentStatusData())
+     * @param array $request     The request being handled (empty for the payment page)
+     *
+     * @return bool FALSE when the status of the notified attempt could not be read
+     */
+    private function noteExtraApproval(int $order_id, array $status_data, array $request): bool
+    {
+        // The payments that paid the order: its captured transactions of this plugin
+        $paid_ids = [];
+        try {
+            $current_transaction_id = (new shopOrderParamsModel())->getOne($order_id, 'payment_transaction_id');
+            $current = $current_transaction_id ? self::getTransaction($current_transaction_id) : null;
+            if (is_array($current) && ($current['plugin'] ?? '') === $this->id && (string)($current['native_id'] ?? '') !== '') {
+                $paid_ids[] = (string)$current['native_id'];
+            }
+            $fields = ['plugin' => $this->id, 'order_id' => $order_id, 'state' => self::STATE_CAPTURED];
+            if ((string)$this->app_id !== '') {
+                $fields['app_id'] = (string)$this->app_id;
+            }
+            foreach (self::getTransactionsByFields($fields) as $transaction) {
+                if ((string)($transaction['native_id'] ?? '') !== '') {
+                    $paid_ids[] = (string)$transaction['native_id'];
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->logger->error(__FUNCTION__ . ' > the payments of the order were not read (' . get_class($e) . ', code ' . $e->getCode() . '); Order id: ' . $order_id);
+            return true;
+        }
+        $paid_ids = array_values(array_unique($paid_ids));
+        if (!$paid_ids) {
+            // It is not known which payment paid the order: no note that could be wrong
+            return true;
+        }
+        foreach ($paid_ids as $paid_id) {
+            if (!$this->isOrderAttempt($order_id, $paid_id)) {
+                // Not a gateway id of an attempt (e.g. the order number kept by an old version)
+                return true;
+            }
+        }
+
+        $checked = true;
+        $approved = [];
+        $status = trim((string)($status_data['status'] ?? ''));
+        if ($status === 'approved' || $status === self::STATUS_AMOUNT_MISMATCH) {
+            $approved[] = trim((string)($status_data['paynet-order-id'] ?? ''));
+        }
+
+        $notified = $this->isSignedCallback($request, $order_id) && trim((string)$request['status']) === 'approved'
+            ? trim((string)$request['orderid']) : '';
+        if ($notified !== '' && !in_array($notified, $paid_ids, true) && !in_array($notified, $approved, true)
+            && $this->isOrderAttempt($order_id, $notified)) {
+            $response = $this->readAttempt($order_id, $notified);
+            if ($response === null) {
+                $checked = false;
+            } elseif ($response['status'] === 'approved') {
+                $approved[] = $notified;
+            }
+        }
+
+        foreach ($approved as $paynet_order_id) {
+            if ($paynet_order_id !== '' && !in_array($paynet_order_id, $paid_ids, true)) {
+                $this->addOrderNote($order_id, 'PaynetEasy: the order is already paid, and the gateway has one more approved payment ' . $paynet_order_id . ' of this order. Refund the extra payment in the PaynetEasy merchant interface.');
+            }
+        }
+        return $checked;
     }
 
     /**

@@ -80,3 +80,51 @@ msgstr ""
 
 msgid "Payment method"
 msgstr ""
+
+msgid "Card number"
+msgstr "Card number"
+
+msgid "Name on the card"
+msgstr "Name on the card"
+
+msgid "Expiry month"
+msgstr "Expiry month"
+
+msgid "Expiry year"
+msgstr "Expiry year"
+
+msgid "Pay"
+msgstr "Pay"
+
+msgid "Card payment needs a secure (https) connection."
+msgstr "Card payment needs a secure (https) connection."
+
+msgid "Check the card details and try again."
+msgstr "Check the card details and try again."
+
+msgid "Payment is being processed"
+msgstr "Payment is being processed"
+
+msgid "The order has already been paid."
+msgstr "The order has already been paid."
+
+msgid "The payment could not be processed. Please try again later or contact the store."
+msgstr "The payment could not be processed. Please try again later or contact the store."
+
+msgid "The payment could not be started. Please try again later or contact the store."
+msgstr "The payment could not be started. Please try again later or contact the store."
+
+msgid "The payment is being checked. Please contact the store."
+msgstr "The payment is being checked. Please contact the store."
+
+msgid "The payment is being processed. This page is updated automatically. Please do not pay again."
+msgstr "The payment is being processed. This page is updated automatically. Please do not pay again."
+
+msgid "The payment was declined. Please contact the store to pay for the order."
+msgstr "The payment was declined. Please contact the store to pay for the order."
+
+msgid "The previous payment is still being processed. Please try again in a few minutes."
+msgstr "The previous payment is still being processed. Please try again in a few minutes."
+
+msgid "The result of the payment is not known yet. Please do not pay for the order again: the store will check the payment and contact you."
+msgstr "The result of the payment is not known yet. Please do not pay for the order again: the store will check the payment and contact you."
