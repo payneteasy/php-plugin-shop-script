@@ -15,8 +15,14 @@ class payneteasyPayment extends waPayment implements waIPayment
     /** Extra status queries while the customer waits for a "processing" payment */
     private const STATUS_RETRIES = 3;
 
-    /** Seconds between those status queries */
-    private const STATUS_RETRY_DELAY = 2;
+    /** Seconds between those status queries (not shorter than STATUS_WINDOW) */
+    private const STATUS_RETRY_DELAY = 3;
+
+    /**
+     * Seconds during which a customer request makes at most one status request per order
+     * to the gateway, and the same signed gateway notification is processed at most once.
+     */
+    private const STATUS_WINDOW = 3;
 
     /**
      * Seconds during which only one request per order waits for the payment status.
@@ -47,12 +53,6 @@ class payneteasyPayment extends waPayment implements waIPayment
      * no attempt is approved or in progress: the order is left unchanged and no new sale starts.
      */
     private const STATUS_UNKNOWN = 'unknown';
-
-    /**
-     * Requests that may ask the gateway, per client address and period (seconds).
-     */
-    private const CLIENT_LIMIT = 60;
-    private const CLIENT_PERIOD = 600;
 
     private ?string $order_id = null;
 
@@ -199,7 +199,9 @@ class payneteasyPayment extends waPayment implements waIPayment
                     return $this->renderMessage($this->_w('The payment is being checked. Please contact the store.'));
                 }
 
-                $pay_url = $this->getRelayUrl().'?transaction_result=result&app_id='.$this->app_id.'&merchant_id='.$this->merchant_id.'&order_id='.$order->id;
+                // The customer opens this address: it carries the return token of the order
+                $pay_url = $this->getRelayUrl().'?transaction_result=result&app_id='.$this->app_id.'&merchant_id='.$this->merchant_id.'&order_id='.$order->id
+                    . '&rt=' . $this->returnToken((int)$order->id);
                 if ($this->three_d_secure) {
                     $status = $this->getPageStatus((int)$order->id);
                     if ($status === null || trim((string)($status['status'] ?? '')) === self::STATUS_UNKNOWN) {
@@ -1083,13 +1085,8 @@ class payneteasyPayment extends waPayment implements waIPayment
     {
         $this->setPayneteasyLogger();
 
-        // Return url
-        $params = base64_encode(json_encode([
-            'type' => 'return',
-            'app_id' => $this->app_id, 
-            'merchant_id' => $this->merchant_id
-        ]));
-        $return_url = $this->getRelayUrl() . '?params=' . rawurlencode($params) . '&order_id=' . (int)$order->id;
+        // Return url (with the return token of the order)
+        $return_url = $this->getReturnUrl((int)$order->id);
 
         $email = $order->getContact()->get('email', 'default');
         $phone = $order->getContact()->get('phone', 'default');
@@ -1426,12 +1423,32 @@ class payneteasyPayment extends waPayment implements waIPayment
         $this->setPayneteasyLogger()
              ->setOption('additionalCommonText', $this->request_type . '-' . rand(1111, 9999));
 
+        // TRUE once the request is known to be a signed gateway notification of the order
+        // or a request of its customer
+        $classified = false;
+        $order_id = 0;
         try {
-//            if (!$this->order_id || !$request['order_id']) {
-//                throw new waPaymentException($this->_w('Order ID not found.'));
-//            }
+            // The kind of the request is found before the order is read. A request that is
+            // neither a signed gateway notification of the order nor a request of its customer
+            // gets the same answer for any order number, without reading or changing anything.
+            try {
+                $order_id = (int)self::validateOrderId($this->order_id ?? $request['order_id'] ?? null);
+            } catch (waPaymentException $e) {
+                $order_id = 0;
+            }
+            $signed = $order_id > 0 && $this->isSignedCallback($request, $order_id);
+            if (!$signed && !$this->isOrderOwner($request, $order_id)) {
+                return $this->answerOutsider($request);
+            }
+            $classified = true;
 
-            $order_id = (int)self::validateOrderId($this->order_id ?? $request['order_id'] ?? null);
+            // The same signed notification is processed at most once in STATUS_WINDOW seconds:
+            // a repeat within it is answered so that the gateway sends it again later
+            if ($signed && $this->request_type !== 'return'
+                && $this->isRepeatedNotification($order_id, (string)$request['control'])) {
+                $this->logger->debug(__FUNCTION__ . ' > the same notification within ' . self::STATUS_WINDOW . ' s; Order id: ' . $order_id);
+                return $this->answerRetry(self::STATUS_WINDOW);
+            }
 
             $order_model = new shopOrderModel();
             $order_by_id = $order_model->getById($order_id);
@@ -1453,24 +1470,31 @@ class payneteasyPayment extends waPayment implements waIPayment
             $order = waOrder::factory($order_by_id);
             $is_paid = !empty($order_by_id['paid_date']);
 
-            // Anyone can open this address: a request that is not a signed gateway
-            // notification asks the gateway only within a limit per client address
-            if (!$this->isSignedCallback($request, $order_id) && !$this->mayAskGateway()) {
-                $this->logger->error(__FUNCTION__ . ' > too many requests from the client address; Order id: ' . $order_id);
-                // The customer return carries the gateway fields too: it gets the wait page
-                if ($this->request_type !== 'return'
-                    && ($this->request_type === 'webhook' || $this->isGatewayCallback($request))) {
-                    wa()->getResponse()->setStatus(429);
-                    wa()->getResponse()->sendHeaders();
-                    echo 'busy';
-                    return array('template' => false);
+            // Customer requests (the customer return signed by the gateway too) make at most one
+            // status request per order to the gateway in STATUS_WINDOW seconds: within the window
+            // the customer gets the wait page. Signed notifications are not limited by it.
+            if ((!$signed || $this->request_type === 'return') && !$this->acquireStatusWindow($order_id)) {
+                // A result that is already final in the shop is shown at once, without the gateway
+                // (e.g. two returns in the same second): the success or fail page as usual
+                $shop_state = $this->isNotificationRequest($request) ? '' : $this->getShopFinalState($order_id, $order_by_id);
+                if ($shop_state !== '') {
+                    $result = array(
+                        'redirect' => $this->getAdapter()->getBackUrl(
+                            $shop_state === 'paid' ? waAppPayment::URL_SUCCESS : waAppPayment::URL_FAIL,
+                            ['order_id' => $order_id]
+                        ),
+                    );
+                    if ($this->request_type === 'return') {
+                        $result['message'] = 'return';
+                    }
+                    return $result;
                 }
-                return $this->renderWaitPage();
+                return $this->renderWaitPage(true, $order_id);
             }
 
             // A signed notification may bring the gateway id of a card sale whose answer was lost;
             // for the customer the gateway is asked for such a sale by the order number
-            if ($this->isSignedCallback($request, $order_id)) {
+            if ($signed) {
                 $this->adoptCallbackAttempt($order_id, $request);
                 // A gateway payment that is not an attempt of the order (e.g. the mark of its
                 // lost answer was removed meanwhile) is checked with the gateway first
@@ -1487,7 +1511,7 @@ class payneteasyPayment extends waPayment implements waIPayment
                 }
                 if ($late === 'retry') {
                     // The customer waits on a page that asks again
-                    return $this->renderWaitPage();
+                    return $this->renderWaitPage(true, $order_id);
                 }
             } elseif ($this->hasUnknownMark($order_id)) {
                 $this->resolveLostSale($order_id);
@@ -1508,8 +1532,8 @@ class payneteasyPayment extends waPayment implements waIPayment
             // ask the gateway again a few times instead of relying on a later server callback.
             $customer_request = $this->request_type === 'return'
                 || ($this->request_type !== 'webhook' && !$this->isGatewayCallback($request));
-            // The return URL is public: only one request per order may wait for the
-            // status at a time, repeated requests get the current status at once.
+            // Only one request per order may wait for the status at a time (the wait holds a
+            // server process), repeated requests get the current status at once.
             if ($customer_request && trim((string)($status_data['status'] ?? '')) === 'processing') {
                 $customer_request = $this->acquireStatusWait($order_id);
             }
@@ -1518,6 +1542,10 @@ class payneteasyPayment extends waPayment implements waIPayment
                     && trim((string)($status_data['status'] ?? '')) === 'processing';
                  $attempt++) {
                 sleep(self::STATUS_RETRY_DELAY);
+                // Each status request of the wait takes the window of the order again
+                if (!$this->acquireStatusWindow($order_id)) {
+                    break;
+                }
                 $status_data = $this->getPaymentStatusData($order_id);
             }
 
@@ -1553,7 +1581,7 @@ class payneteasyPayment extends waPayment implements waIPayment
                 // The shop failed to record the approved payment: no automatic refresh, each
                 // new attempt may repeat side effects of the shop (e.g. affiliate bonuses);
                 // the gateway notification records it again
-                return $this->renderWaitPage(empty($transaction_data['payneteasy_not_recorded']));
+                return $this->renderWaitPage(empty($transaction_data['payneteasy_not_recorded']), $order_id);
             }
 
             if ($this->request_type === 'return') {
@@ -1598,8 +1626,9 @@ class payneteasyPayment extends waPayment implements waIPayment
             );
             wa()->getResponse()->redirect($url);
         } catch (waPaymentException $e) {
-            // Unknown order, an order of another payment method, an invalid number:
-            // nothing to update. The request is answered without a server error.
+            // Only after the request is classified (an invalid number is answered above as
+            // any other outsider request): an unknown order, an order of another payment
+            // method; nothing to update. The request is answered without a server error.
             $this->logger->error(sprintf(
                 __FUNCTION__ . ' > %s; Order id: %s',
                 $e->getMessage(),
@@ -1617,6 +1646,9 @@ class payneteasyPayment extends waPayment implements waIPayment
                 'redirect' => wa()->getRouteUrl('shop/frontend', array(), true),
             );
         } catch (\Throwable $e) {
+            if (!$classified) {
+                return $this->answerOutsider((array)$request);
+            }
             // The customer return carries the gateway fields too: the customer waits for the
             // result on a page that asks again (the result may be a payment)
             if ($this->request_type === 'return') {
@@ -1626,7 +1658,7 @@ class payneteasyPayment extends waPayment implements waIPayment
                     $e->getMessage(),
                     is_scalar($this->order_id ?? null) ? $this->order_id : ''
                 ));
-                return $this->renderWaitPage();
+                return $this->renderWaitPage(true, $order_id);
             }
             // A gateway notification that could not be handled (the gateway or the database
             // failed): answered so that the gateway sends it again, not left to the relay
@@ -1657,12 +1689,14 @@ class payneteasyPayment extends waPayment implements waIPayment
     /**
      * Answer to a gateway notification that has to come again (HTTP 503)
      *
+     * @param int $retry_after Seconds for the Retry-After header
+     *
      * @return array
      */
-    private function answerRetry(): array
+    private function answerRetry(int $retry_after = 60): array
     {
         wa()->getResponse()->setStatus(503);
-        wa()->getResponse()->addHeader('Retry-After', '60');
+        wa()->getResponse()->addHeader('Retry-After', (string)$retry_after);
         wa()->getResponse()->sendHeaders();
         echo 'retry';
         return array('template' => false);
@@ -1728,9 +1762,10 @@ class payneteasyPayment extends waPayment implements waIPayment
     /**
      * Allows a request to wait for the final payment status of the order.
      *
-     * The return URL can be opened by anyone, and waiting means several status
-     * requests to the gateway. One request per order may wait within
-     * STATUS_WAIT_INTERVAL seconds; the others answer with the current status.
+     * Waiting means several status requests to the gateway and a server process held
+     * for them. One request per order may wait within STATUS_WAIT_INTERVAL seconds; the
+     * others answer with the current status. Each status request of the wait also takes
+     * the window of acquireStatusWindow().
      *
      * @param int $order_id Order ID.
      *
@@ -2480,58 +2515,257 @@ class payneteasyPayment extends waPayment implements waIPayment
     }
 
     /**
-     * Counts a request that may ask the gateway, per client address: FALSE when the
-     * address has made CLIENT_LIMIT such requests in CLIENT_PERIOD seconds. There is
-     * no limit per order: an outsider must not block the customer of the order.
+     * Return token of the order for the addresses the customer opens: the first 32 hex
+     * digits of HMAC-SHA256("return:" + order id) with the control key. Nothing is stored.
+     * Empty without a control key: then no request is recognized by the token.
+     *
+     * @param int $order_id
+     *
+     * @return string
      */
-    private function mayAskGateway(): bool
+    private function returnToken(int $order_id): string
+    {
+        $key = (string)$this->control_key;
+        if ($key === '' || $order_id <= 0) {
+            return '';
+        }
+        return substr(hash_hmac('sha256', 'return:' . $order_id, $key), 0, 32);
+    }
+
+
+    /**
+     * The customer return address of the order, with its return token.
+     *
+     * @param int $order_id
+     *
+     * @return string
+     */
+    private function getReturnUrl(int $order_id): string
+    {
+        $params = base64_encode(json_encode([
+            'type' => 'return',
+            'app_id' => $this->app_id,
+            'merchant_id' => $this->merchant_id
+        ]));
+        return $this->getRelayUrl() . '?params=' . rawurlencode($params) . '&order_id=' . $order_id
+            . '&rt=' . $this->returnToken($order_id);
+    }
+
+
+    /**
+     * TRUE for a request of the customer of the order: it carries the return token of the
+     * order, or the shop session shows the order (checkout, payment link; this also covers
+     * orders started before the return token). Neither the order nor the database is read.
+     *
+     * @param array $request
+     * @param int   $order_id 0 for an invalid order number
+     *
+     * @return bool
+     */
+    private function isOrderOwner(array $request, int $order_id): bool
+    {
+        if ($order_id <= 0) {
+            return false;
+        }
+        $expected = $this->returnToken($order_id);
+        $token = $request['rt'] ?? null;
+        if ($expected !== '' && is_string($token) && hash_equals($expected, strtolower(trim($token)))) {
+            return true;
+        }
+        try {
+            // The session is read only when the browser sent its cookie: no session is started here
+            $session_order = wa()->getStorage()->get('shop/order_id');
+            return is_scalar($session_order) && (string)$session_order === (string)$order_id;
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+
+    /**
+     * A gateway notification (server to server), not a browser: the callback address from
+     * the settings, or a request with the gateway fields that is not the customer return.
+     *
+     * @param array $request
+     *
+     * @return bool
+     */
+    private function isNotificationRequest(array $request): bool
+    {
+        // The customer return carries the gateway fields too: it is never a notification
+        return $this->request_type !== 'return'
+            && ($this->request_type === 'webhook' || $this->isGatewayCallback($request));
+    }
+
+
+    /**
+     * Answer to a request that is neither a signed gateway notification of the order nor a
+     * request of its customer. It is the same for any order number (no such order, another
+     * payment method, waiting, paid, declined): the order is not read, the gateway is not
+     * asked, nothing is locked or written (the log only with debug logging on).
+     *
+     * @param array $request
+     *
+     * @return array
+     */
+    private function answerOutsider(array $request): array
+    {
+        $this->setPayneteasyLogger()->debug(
+            'callbackHandler > neither a signed notification nor the customer of the order',
+            ['Request data' => self::requestLogFields($request)]
+        );
+        if ($this->isNotificationRequest($request)) {
+            return $this->answerBadRequest();
+        }
+        return array(
+            'redirect' => wa()->getRouteUrl('shop/frontend', array(), true),
+        );
+    }
+
+
+    /**
+     * The result of the payment as the shop has already recorded it, read from the shop only:
+     * 'paid' for an order with a paid date; 'declined' when the transaction of the order is a
+     * decline of its latest attempt (an earlier declined attempt may be followed by a new one);
+     * otherwise '' (not final, or not known without the gateway).
+     *
+     * @param int   $order_id
+     * @param array $order_row Order row
+     *
+     * @return string
+     */
+    private function getShopFinalState(int $order_id, array $order_row): string
+    {
+        if (!empty($order_row['paid_date'])) {
+            return 'paid';
+        }
+        try {
+            $transaction_id = (new shopOrderParamsModel())->getOne($order_id, 'payment_transaction_id');
+            $transaction = $transaction_id ? self::getTransaction($transaction_id) : null;
+            if (!is_array($transaction) || ($transaction['state'] ?? null) !== self::STATE_DECLINED) {
+                return '';
+            }
+            $latest = $this->getStoredPaynetOrderId($order_id);
+            return ($latest !== null && $latest > 0 && (string)($transaction['native_id'] ?? '') === (string)$latest) ? 'declined' : '';
+        } catch (\Throwable $e) {
+            return '';
+        }
+    }
+
+
+    /**
+     * Customer requests make at most one status request per order to the gateway in
+     * STATUS_WINDOW seconds. TRUE (and the window starts now) if this request may make it;
+     * FALSE within the window or while another request of the order is taking it.
+     * Without the window file the request is allowed: the customer of the order is not stopped.
+     *
+     * @param int $order_id
+     *
+     * @return bool
+     */
+    private function acquireStatusWindow(int $order_id): bool
     {
         try {
             $dir = wa()->getTempPath('payneteasy', 'shop');
             waFiles::create($dir, true);
-            $handle = @fopen($dir . '/client-' . hash('sha256', (string)($_SERVER['REMOTE_ADDR'] ?? '')), 'c+');
-            if (!$handle || !flock($handle, LOCK_EX)) {
+            $handle = @fopen($dir . '/status-window-' . $order_id, 'c+');
+            if (!$handle) {
                 return true;
             }
-            $data = json_decode((string)stream_get_contents($handle), true);
-            $now = time();
-            if (!is_array($data) || !isset($data['start'], $data['count']) || $now - (int)$data['start'] >= self::CLIENT_PERIOD) {
-                $data = ['start' => $now, 'count' => 0];
+            if (!flock($handle, LOCK_EX | LOCK_NB)) {
+                fclose($handle);
+                return false;
             }
-            $allowed = (int)$data['count'] < self::CLIENT_LIMIT;
+            $last = (float)stream_get_contents($handle);
+            $now = microtime(true);
+            // A time in the future (the clock was set back) does not close the window for good
+            $allowed = $now - $last >= self::STATUS_WINDOW || $last > $now + self::STATUS_WINDOW;
             if ($allowed) {
-                $data['count'] = (int)$data['count'] + 1;
                 ftruncate($handle, 0);
                 rewind($handle);
-                fwrite($handle, json_encode($data));
+                fwrite($handle, sprintf('%.6F', $now));
                 fflush($handle);
             }
             flock($handle, LOCK_UN);
             fclose($handle);
             return $allowed;
         } catch (\Throwable $e) {
-            // Without the counter file the requests are not limited
             return true;
         }
     }
 
+
     /**
-     * Page for a payment that is not final yet: it opens the same address again later.
-     * Without the refresh it says that the result is not known and the store checks it.
+     * TRUE when the same signed notification of the order (the same control value) was taken
+     * for processing less than STATUS_WINDOW seconds ago. Signed notifications are not
+     * limited otherwise. Without the file the notification is processed.
      *
-     * @param bool $refresh Open the address again later
+     * @param int    $order_id
+     * @param string $control  Control value of the signed notification
+     *
+     * @return bool
+     */
+    private function isRepeatedNotification(int $order_id, string $control): bool
+    {
+        try {
+            $dir = wa()->getTempPath('payneteasy', 'shop');
+            waFiles::create($dir, true);
+            $handle = @fopen($dir . '/notification-' . $order_id, 'c+');
+            if (!$handle) {
+                return false;
+            }
+            if (!flock($handle, LOCK_EX)) {
+                fclose($handle);
+                return false;
+            }
+            $now = microtime(true);
+            $seen = json_decode((string)stream_get_contents($handle), true);
+            $seen = is_array($seen) ? $seen : [];
+            // Only the notifications of the current window are kept
+            foreach ($seen as $hash => $time) {
+                if (!is_numeric($time) || $now - (float)$time >= self::STATUS_WINDOW || (float)$time > $now + self::STATUS_WINDOW) {
+                    unset($seen[$hash]);
+                }
+            }
+            $hash = hash('sha256', strtolower(trim($control)));
+            $repeated = isset($seen[$hash]);
+            if (!$repeated) {
+                $seen[$hash] = $now;
+                ftruncate($handle, 0);
+                rewind($handle);
+                fwrite($handle, (string)json_encode($seen));
+                fflush($handle);
+            }
+            flock($handle, LOCK_UN);
+            fclose($handle);
+            return $repeated;
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+
+    /**
+     * Page for a payment that is not final yet: it opens the return address of the order
+     * (with its return token) again later, or the same address when the order is not given.
+     * Without the refresh it says that the result is not known and the store checks it.
+     * Only for a signed request or a request of the customer of the order.
+     *
+     * @param bool $refresh  Open the address again later
+     * @param int  $order_id Order of the request, 0 if not known
      *
      * @return array
      */
-    private function renderWaitPage(bool $refresh = true): array
+    private function renderWaitPage(bool $refresh = true, int $order_id = 0): array
     {
+        $refresh_url = ($refresh && $order_id > 0 && $this->returnToken($order_id) !== '') ? $this->getReturnUrl($order_id) : '';
         $text = $refresh
             ? $this->_w('The payment is being processed. This page is updated automatically. Please do not pay again.')
             : $this->_w('The result of the payment is not known yet. Please do not pay for the order again: the store will check the payment and contact you.');
         header('Content-Type: text/html; charset=utf-8');
         header('Cache-Control: no-store');
         echo '<!DOCTYPE html><html><head><meta charset="utf-8">'
-            . ($refresh ? '<meta http-equiv="refresh" content="10">' : '')
+            . ($refresh ? '<meta http-equiv="refresh" content="10' . ($refresh_url !== '' ? ';url=' . htmlspecialchars($refresh_url, ENT_QUOTES, 'UTF-8') : '') . '">' : '')
             . '<title>' . htmlspecialchars($this->_w('Payment is being processed'), ENT_QUOTES, 'UTF-8') . '</title></head><body>'
             . '<p>' . htmlspecialchars($text, ENT_QUOTES, 'UTF-8') . '</p>'
             . '</body></html>';
