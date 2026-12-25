@@ -2657,7 +2657,8 @@ class payneteasyPayment extends waPayment implements waIPayment
      * Customer requests make at most one status request per order to the gateway in
      * STATUS_WINDOW seconds. TRUE (and the window starts now) if this request may make it;
      * FALSE within the window or while another request of the order is taking it.
-     * Without the window file the request is allowed: the customer of the order is not stopped.
+     * Without the window file or a working file lock the request is allowed: the customer of
+     * the order is not stopped.
      *
      * @param int $order_id
      *
@@ -2672,9 +2673,11 @@ class payneteasyPayment extends waPayment implements waIPayment
             if (!$handle) {
                 return true;
             }
-            if (!flock($handle, LOCK_EX | LOCK_NB)) {
+            if (!flock($handle, LOCK_EX | LOCK_NB, $wouldblock)) {
                 fclose($handle);
-                return false;
+                // Busy: another request of the order holds the window. A failed lock (a file
+                // system without locks) does not limit the request.
+                return !$wouldblock;
             }
             $last = (float)stream_get_contents($handle);
             $now = microtime(true);
